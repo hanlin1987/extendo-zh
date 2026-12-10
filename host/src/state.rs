@@ -3,7 +3,6 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::TcpStream;
 use std::path::PathBuf;
-use std::sync::atomic::AtomicU64;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -40,10 +39,10 @@ pub struct Settings {
     /// Windows: Extendo switches Virtual Display Driver's monitor on only
     /// while a tablet is connected.
     pub manage_virtual_display: bool,
-    /// 观看端连上时按顺序自动启动的文件/程序（v0.7.0）。已在运行的 exe
+    /// 客户端连上时按顺序自动启动的文件/程序（v0.7.0）。已在运行的 exe
     /// 不会重复启动；每个条目各自记住是否静默。
     pub autostart: Vec<AutostartItem>,
-    /// 最后一个观看端断开后，自动关闭由本功能拉起的程序（v0.7.0）。
+    /// 最后一个客户端断开后，自动关闭由本功能拉起的程序（v0.7.0）。
     pub autostart_close: bool,
     /// 断开后延迟多少分钟再关闭，0 = 立即（v0.7.0）。
     pub autostart_close_min: f32,
@@ -79,7 +78,7 @@ pub struct TrustedDevice {
     pub name: String,
 }
 
-/// 「观看端连上时自动启动」的一条配置（v0.7.0）。
+/// 「客户端连上时自动启动」的一条配置（v0.7.0）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AutostartItem {
     /// 文件或程序的完整路径。
@@ -383,12 +382,6 @@ pub struct Shared {
     /// Session id -> command channel. One entry per connected viewer; v0.6.0
     /// serves up to two at once, each on its own monitor.
     pub sessions: Mutex<HashMap<u64, Sender<SessionCommand>>>,
-    /// 当前占着主机的会话 id；0 表示空闲。
-    ///
-    /// v0.6.5 起仍是一次只接一路，但语义改为远程桌面式接管：新客户端认证
-    /// 成功后先断开旧会话，再把自己写进来。用会话 id 而不是布尔值，旧会话
-    /// 晚一点退出时不会误清新会话的占位。
-    pub active_session: AtomicU64,
     /// 每个已接受连接的 socket 克隆。新会话接管时可强制关掉卡死、无法
     /// 处理命令的旧连接；正常旧会话优先走 MSG_BYE，避免客户端自动重连。
     pub session_streams: Mutex<HashMap<u64, TcpStream>>,
@@ -472,20 +465,24 @@ impl Shared {
         }
     }
 
-    /// Claims a monitor for a session. False when another session has it.
-    pub fn take_screen(&self, screen: u8, session: u64) -> bool {
-        let mut taken = self.screens_taken.lock().unwrap();
-        match taken.get(&screen) {
-            Some(&owner) if owner != session => false,
-            _ => {
-                taken.insert(screen, session);
-                true
-            }
-        }
+    /// Claims a monitor for a session, evicting whoever had it.
+    /// Caller is responsible for kicking the evicted session first.
+    pub fn force_take_screen(&self, screen: u8, session: u64) {
+        self.screens_taken
+            .lock()
+            .unwrap()
+            .insert(screen, session);
     }
 
     pub fn screen_busy(&self, screen: u8) -> bool {
         self.screens_taken.lock().unwrap().contains_key(&screen)
+    }
+
+    /// The session currently showing `screen`, if any. Used to kick only the
+    /// viewer on the screen a new client asked for, leaving viewers on other
+    /// screens streaming.
+    pub fn screen_owner(&self, screen: u8) -> Option<u64> {
+        self.screens_taken.lock().unwrap().get(&screen).copied()
     }
 
     /// Gives back every monitor a session held. Called when it ends, so the

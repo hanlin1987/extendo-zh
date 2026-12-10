@@ -35,17 +35,15 @@ fn main() -> eframe::Result {
         return headless::run(&arg);
     }
     let options = eframe::NativeOptions {
-        // 登录窗口固定大小且不可缩放（v0.4.0）：界面按 900x620 设计，
-        // 允许拉大只会让控件间距变样。串流时另切全屏，和这个尺寸无关。
+        // 登录窗口 600x900 竖屏，可拉伸（与服务端一致）；拉伸时字体不变（egui 默认不随窗口缩放）。
         viewport: egui::ViewportBuilder::default()
-            .with_title("Extendo 副屏")
-            .with_inner_size([900.0, 620.0])
-            .with_resizable(false)
-            .with_maximize_button(false),
+            .with_title("Extendo 客户端")
+            .with_inner_size([600.0, 900.0])
+            .with_min_inner_size([440.0, 560.0]),
         ..Default::default()
     };
     eframe::run_native(
-        "Extendo 副屏",
+        "Extendo 客户端",
         options,
         Box::new(|cc| {
             // 托盘先挂上：窗口哪怕第一帧就被收起来，也有地方点回来（v0.4.7）。
@@ -115,7 +113,7 @@ fn init_logging() {
     log::set_max_level(level);
     match path {
         Some(path) => log::info!(
-            "Extendo 观看端 {} 启动，日志写在 {}",
+            "Extendo 客户端 {} 启动，日志写在 {}",
             env!("CARGO_PKG_VERSION"),
             path.display()
         ),

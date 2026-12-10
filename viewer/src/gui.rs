@@ -1,4 +1,41 @@
-//! The viewer window: host discovery, pairing and the streamed picture.
+/// 设置持久化：看哪块屏、画质档位等，关掉再开还在。
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct SettingsStore {
+    wanted_screen: u8,
+    quality: u8,
+    custom_fps: u32,
+    custom_bitrate: u32,
+    resolution_choice: u8,
+    scale: f32,
+    clipboard_sync: bool,
+    show_stats: bool,
+    auto_reconnect: bool,
+}
+
+impl SettingsStore {
+    fn load() -> Self {
+        let path = settings_path();
+        match std::fs::read_to_string(&path) {
+            Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
+            Err(_) => Self::default(),
+        }
+    }
+    fn save(&self) {
+        if let Ok(s) = serde_json::to_string_pretty(self) {
+            if let Some(dir) = std::path::Path::new(&settings_path()).parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(settings_path(), s);
+        }
+    }
+}
+
+fn settings_path() -> std::path::PathBuf {
+    let dir = dirs::data_dir().unwrap_or_else(|| std::path::PathBuf::from("."));
+    dir.join("extendo-viewer").join("settings.json")
+}
+
+/// The viewer window: host discovery, pairing and the streamed picture.
 
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -11,7 +48,7 @@ use egui::{Color32, ColorImage, TextureHandle, TextureOptions};
 // ---------------------------------------------------------------------------
 // 主题：配色取自安卓客户端 Theme.kt（暗色方案 + 品牌蓝紫渐变），让两个端观感一致。
 // ---------------------------------------------------------------------------
-// 观看端的主色是紫色（v0.5.7 第二轮改成紫色；最早试过青绿，太跳）：主机的图标
+// 客户端的主色是紫色（v0.5.7 第二轮改成紫色；最早试过青绿，太跳）：主机的图标
 // 是蓝紫，两端装在同一台机器上、托盘里并排出现时，光看颜色就能分出哪个是主机、
 // 哪个是副屏。
 const BRAND_BLUE: Color32 = Color32::from_rgb(0x7C, 0x3A, 0xED);
@@ -69,13 +106,13 @@ fn install_theme(ctx: &egui::Context) {
         v.widgets.active.weak_bg_fill = PRIMARY_CONTAINER;
         v.widgets.active.fg_stroke.color = ON_PRIMARY;
         for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active] {
-            w.corner_radius = 10.0.into();
+            w.corner_radius = 8.0.into();
         }
         style.spacing.button_padding = egui::vec2(14.0, 7.0);
         style.spacing.item_spacing = egui::vec2(10.0, 8.0);
         style.text_styles.insert(
             egui::TextStyle::Heading,
-            egui::FontId::proportional(20.0),
+            egui::FontId::proportional(16.0),
         );
         style.text_styles.insert(
             egui::TextStyle::Body,
@@ -137,14 +174,15 @@ fn section_card(
 ) {
     egui::Frame::default()
         .fill(SURFACE_LOW)
-        .corner_radius(18.0)
-        .inner_margin(16.0)
+        .corner_radius(16.0)
+        .inner_margin(20.0)
         .show(ui, |ui| {
+            ui.set_width(ui.available_width()); // 撑满整行，与 Hero 渐变卡左右对齐
             ui.horizontal(|ui| {
                 egui::Frame::default()
                     .fill(PRIMARY_CONTAINER)
-                    .corner_radius(11.0)
-                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .corner_radius(14.0)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.label(
                             egui::RichText::new(icon)
@@ -165,14 +203,29 @@ fn section_card(
             ui.add_space(6.0);
             content(ui);
         });
-    ui.add_space(12.0);
+    ui.add_space(16.0);
 }
 
-/// 主按钮（品牌蓝紫色，白字）。
+/// 开关行（设置页功能卡用，与安卓 SwitchRow 一致）：标题 + 说明 + 右侧开关。
+fn toggle_row(ui: &mut egui::Ui, title: &str, subtitle: &str, value: &mut bool) {
+    ui.horizontal(|ui| {
+        ui.vertical(|ui| {
+            ui.label(egui::RichText::new(title).strong().size(14.0));
+            ui.label(
+                egui::RichText::new(subtitle).size(11.5).color(TEXT_DIM),
+            );
+        });
+        // 开关推到最右
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(egui::Checkbox::new(value, ""));
+        });
+    });
+    ui.add_space(6.0);
+}
 fn primary_button(text: &str) -> egui::Button<'_> {
     egui::Button::new(egui::RichText::new(text).strong().color(Color32::WHITE))
         .fill(ACCENT)
-        .corner_radius(10.0)
+        .corner_radius(8.0)
         .min_size(egui::vec2(96.0, 34.0))
 }
 
@@ -180,7 +233,7 @@ fn primary_button(text: &str) -> egui::Button<'_> {
 fn ghost_button(text: &str) -> egui::Button<'_> {
     egui::Button::new(text)
         .fill(SURFACE_HIGH)
-        .corner_radius(10.0)
+        .corner_radius(8.0)
 }
 
 // ---------------------------------------------------------------------------
@@ -223,6 +276,8 @@ pub enum ConnectEvent {
 enum Phase {
     /// Host list + manual address entry.
     Home { hosts: Vec<Host>, scanning: bool },
+    /// 设置页（与安卓端一致：分辨率/缩放/画质/输入/看哪块屏/关于）。
+    Settings,
     /// The host's certificate is new; confirm the code shown on the PC too.
     Pairing { code: String, host: Host },
     /// Full-screen black with a spinner while the handshake is being set up
@@ -239,6 +294,10 @@ enum Action {
     Connect(Host),
     ConfirmPairing,
     CancelPairing,
+    /// 打开设置页（安卓端齿轮）。
+    OpenSettings,
+    /// 从设置页返回主界面。
+    BackHome,
     /// Leave the picture (Esc) or the failure screen: back to the host list.
     Back,
 }
@@ -379,7 +438,7 @@ pub struct App {
     /// Holds the host, the earliest attempt, and the size seen last frame: as
     /// long as the window keeps resizing, the deadline is pushed back.
     pending_connect: Option<(Host, std::time::Instant, (u16, u16))>,
-    /// 连过的电脑：一台一条，按证书指纹归并（v0.5.6 观看端，与安卓端同规则）。
+    /// 连过的电脑：一台一条，按证书指纹归并（v0.5.6 客户端，与安卓端同规则）。
     book: HostBook,
     /// 当前会话主机的证书指纹（十六进制），收到地址表时用来认领记录。
     last_fp: String,
@@ -389,6 +448,8 @@ pub struct App {
     /// 点卡片右侧的「▾」展开；进程内记住，不用每次都点一遍。
     expanded_addrs: std::collections::HashSet<String>,
     /// 失败页是什么时候亮起来的（v0.5.7）。到 [`FAIL_LINGER`] 就自动回主界面，
+    /// 当前展开的「更多菜单」是哪一条记录的 id（同时只开一个）。
+    open_menu: Option<String>,
     /// 用户不必再点一次「返回」。
     failed_at: Option<std::time::Instant>,
     /// 是否已经收到第一帧；没有就继续显示黑底转圈。
@@ -409,8 +470,25 @@ pub struct App {
     /// 窗口已经收进托盘（v0.4.7）。这时 `ui()` 不再被调用，串流的画面帧
     /// 只能在 `logic()` 里丢掉，否则通道会一直涨。
     hidden: bool,
-    /// 要看主机哪一块屏：界面已经不给选了（v0.5.7 改成一次只接一路，
-    /// 「哪块屏」这一栏没有意义），一律让主机自己挑一块空闲的。
+    /// 要看主机哪一块屏（主屏 / 副屏 / 自动）。主界面有下拉框可改；
+    /// 主机按屏独占，连副屏而主机没物理副屏时会自动建一块虚拟屏。
+    wanted_screen: u8,
+    /// 画质档位：0=自动 1=流畅 2=低延迟 3=清晰 4=自定义（与安卓端 Quality 枚举一致）。
+    quality: u8,
+    /// 自定义帧率（quality==4 时生效）。
+    custom_fps: u32,
+    /// 自定义码率 Mbps（quality==4 时生效）。
+    custom_bitrate: u32,
+    /// 分辨率上限：0=本设备最佳 1=高1920 2=中1600 3=低1280。
+    resolution_choice: u8,
+    /// 缩放（1.0~2.5，步进0.25）。
+    scale: f32,
+    /// 输入模式：0=触控 1=触控板 2=鼠标。
+    input_mode: u8,
+    /// 功能开关。
+    clipboard_sync: bool,
+    show_stats: bool,
+    auto_reconnect: bool,
     /// 键鼠转发（v0.6.1）：指针位置、三个键、滚轮、键盘。
     ///
     /// 里面记着「上一次发到哪」「哪几个键在主机上按着」，所以换会话必须
@@ -427,6 +505,7 @@ impl App {
         install_theme(&cc.egui_ctx);
         // 托盘线程要用这个 ctx 把窗口叫回来（v0.4.7）。
         crate::tray::attach(&cc.egui_ctx);
+        let saved = SettingsStore::load();
         Self {
             phase: Phase::Home { hosts: Vec::new(), scanning: true },
             connect_rx: None,
@@ -448,6 +527,7 @@ impl App {
             last_fp: String::new(),
             renaming: None,
             expanded_addrs: std::collections::HashSet::new(),
+            open_menu: None,
             failed_at: None,
             got_frame: false,
             resume: None,
@@ -455,6 +535,16 @@ impl App {
             cursor_renderer: crate::cursor::CursorRenderer::default(),
             cursor_seen: 0,
             hidden: false,
+            wanted_screen: saved.wanted_screen,
+            quality: saved.quality,          // 自动
+            custom_fps: saved.custom_fps,
+            custom_bitrate: saved.custom_bitrate,  // Mbps
+            resolution_choice: saved.resolution_choice, // 本设备最佳
+            scale: saved.scale,
+            input_mode: 0,      // 触控
+            clipboard_sync: saved.clipboard_sync,
+            show_stats: saved.show_stats,
+            auto_reconnect: saved.auto_reconnect,
             remote: crate::remote_input::RemoteInput::default(),
         }
     }
@@ -480,11 +570,9 @@ impl App {
     }
 
     fn start_scan(&mut self) {
-        if let Phase::Home { scanning, .. } = &mut self.phase {
-            if *scanning {
-                return;
-            }
+        if let Phase::Home { scanning, hosts, .. } = &mut self.phase {
             *scanning = true;
+            hosts.clear(); // 重启扫描时清掉旧结果
         } else {
             return;
         }
@@ -519,9 +607,14 @@ impl App {
         self.connect_rx = Some(rx);
         self.last_host = Some(host.clone());
         let size = self.window_size;
-        let screen = SCREEN_AUTO;
+        let screen = self.wanted_screen;
+        // 画质设置打包进握手：用户在设置页选的档位会真正发出去。
+        let quality = self.quality;
+        let custom_fps = self.custom_fps;
+        let custom_bitrate = self.custom_bitrate;
+        let resolution_choice = self.resolution_choice;
         log::info!(
-            "连接 {}:{}，按顺序尝试：{}，请求画面 {}x{}",
+            "连接 {}:{}，按顺序尝试：{}，请求画面 {}x{}，要的屏 {}，画质档 {}",
             host.address,
             host.port,
             host.addresses
@@ -530,10 +623,12 @@ impl App {
                 .collect::<Vec<_>>()
                 .join(" → "),
             size.0,
-            size.1
+            size.1,
+            screen,
+            quality
         );
         thread::Builder::new().name("connect".into()).spawn(move || {
-            run_connect(host, size, screen, tx);
+            run_connect(host, size, screen, quality, custom_fps, custom_bitrate, resolution_choice, tx);
         }).ok();
     }
 
@@ -648,14 +743,23 @@ impl App {
 
 /// Background thread: probe the host's certificate (pairing on first use),
 /// then connect and park until the stream ends.
-fn run_connect(host: Host, size: (u16, u16), screen: u8, tx: Sender<ConnectEvent>) {
+fn run_connect(
+    host: Host,
+    size: (u16, u16),
+    screen: u8,
+    quality: u8,
+    custom_fps: u32,
+    custom_bitrate: u32,
+    resolution_choice: u8,
+    tx: Sender<ConnectEvent>,
+) {
     // A host that could not start capturing drops the connection right away;
     // that is often transient (a previous session's capture shutting down,
     // the virtual display still being created), so try a few times.
     const ATTEMPTS: u32 = 3;
     let mut last: Option<anyhow::Error> = None;
     for attempt in 1..=ATTEMPTS {
-        match attempt_connect(&host, size, screen, &tx) {
+        match attempt_connect(&host, size, screen, quality, custom_fps, custom_bitrate, resolution_choice, &tx) {
             Ok((session, reached, reached_port, fingerprint, resolved)) => {
                 let _ = tx.send(ConnectEvent::Streaming {
                     session: Box::new(session),
@@ -689,6 +793,10 @@ fn attempt_connect(
     host: &Host,
     size: (u16, u16),
     screen: u8,
+    quality: u8,
+    custom_fps: u32,
+    custom_bitrate: u32,
+    resolution_choice: u8,
     tx: &Sender<ConnectEvent>,
 ) -> anyhow::Result<(Session, String, u16, String, Vec<String>)> {
     // 第一次握手只为拿主机的证书指纹。这一步也是唯一要查 DNS 的地方：
@@ -712,13 +820,35 @@ fn attempt_connect(
         }
         trust.trust(&fingerprint)?;
     }
-    let width = size.0.max(320) & !1;
-    let height = size.1.max(240) & !1;
-    // The host encodes with software H.264: 60 fps at 1440p or more would just
-    // stall. Ask for 30 fps there and give it a little more bitrate.
+    // 分辨率上限（设置页选的档位）：0=本设备最佳 1=高1920 2=中1600 3=低1280。
+    let max_w: u16 = match resolution_choice {
+        1 => 1920,
+        2 => 1600,
+        3 => 1280,
+        _ => u16::MAX,
+    };
+    let (mut width, mut height) = size;
+    if width > max_w {
+        let scale = max_w as f32 / width as f32;
+        height = (height as f32 * scale) as u16;
+        width = max_w;
+    }
+    let width = width.max(320) & !1;
+    let height = height.max(240) & !1;
+    // 画质档位（与安卓端 Quality 枚举一致）：
+    // 0=自动 1=流畅(60fps/12M) 2=低延迟(60fps/6M) 3=清晰(30fps/30M) 4=自定义。
+    // 自动时保留原逻辑：高分辨率降 30fps 避免软件编码卡死。
     let pixels = width as u32 * height as u32;
-    let (fps, bitrate_kbps) = if pixels > 2_200_000 { (30, 25_000) } else { (60, 20_000) };
-    log::info!("请求画面 {width}x{height} @ {fps} fps, {bitrate_kbps} kbps");
+    let (fps, bitrate_kbps) = match quality {
+        1 => (60, 12_000),
+        2 => (60, 6_000),
+        3 => (30, 30_000),
+        4 => (custom_fps.min(120) as u8, custom_bitrate.clamp(2, 60) * 1_000),
+        _ => {
+            if pixels > 2_200_000 { (30, 25_000) } else { (60, 20_000) }
+        }
+    };
+    log::info!("请求画面 {width}x{height} @ {fps} fps, {bitrate_kbps} kbps (画质档 {quality})");
     // 第二次拨号从刚连上的那个地址起：probe 已经试过整张表，不必再来一遍。
     let mut dial = host.clone();
     if !reached.trim().is_empty() {
@@ -881,6 +1011,11 @@ impl eframe::App for App {
         }
 
         self.take_scan_result();
+        // 后台扫描线程写完结果不会触发重绘：没扫完就定时回来取，
+        // 否则界面一直卡在「搜索中」直到用户动一下鼠标。
+        if matches!(self.phase, Phase::Home { scanning: true, .. }) {
+            ctx.request_repaint_after(Duration::from_millis(300));
+        }
         if let Some(host) = self.auto_connect.take() {
             self.connect_to(&ctx, host);
         }
@@ -974,6 +1109,25 @@ impl App {
                     let _ = tx.send(false);
                 }
                 self.disconnect(Some("已取消连接".into()));
+            }
+            Action::OpenSettings => {
+                self.phase = Phase::Settings;
+            }
+            Action::BackHome => {
+                // 离开设置页时保存设置
+                SettingsStore {
+                    wanted_screen: self.wanted_screen,
+                    quality: self.quality,
+                    custom_fps: self.custom_fps,
+                    custom_bitrate: self.custom_bitrate,
+                    resolution_choice: self.resolution_choice,
+                    scale: self.scale,
+                    clipboard_sync: self.clipboard_sync,
+                    show_stats: self.show_stats,
+                    auto_reconnect: self.auto_reconnect,
+                }.save();
+                self.phase = Phase::Home { hosts: Vec::new(), scanning: true };
+                self.start_scan();
             }
             Action::Back => {
                 // 顺序要紧：先断开，phase 已经不是 Streaming 了，
@@ -1077,7 +1231,7 @@ impl App {
                 );
             } else {
                 // 中性文案：可能是主机停了推流，也可能是链路自己断了 ——
-                // 观看端只看到 EOF。具体原因写在 viewer.log 里（v0.3.36）。
+                // 客户端只看到 EOF。具体原因写在 viewer.log 里（v0.3.36）。
                 self.pending_reason = Some("与主机的连接中断".into());
             }
         }
@@ -1099,27 +1253,22 @@ impl App {
             Phase::Streaming { .. } | Phase::Connecting { .. }
         );
 
-        if !wired {
+        // Home 与 Settings 有自己的顶部栏（标题栏 / 返回栏），不再显示这条
+        // 系统状态栏（含旧的「搜索」按钮——按设计图已移到 WiFi 卡内）。
+        let show_topbar = !wired
+            && !matches!(self.phase, Phase::Home { .. } | Phase::Settings);
+        if show_topbar {
             egui::Panel::top("status").show(ui_root, |ui| {
                 ui.horizontal(|ui| {
-                    // 标题"Extendo 副屏"已在窗口标题栏里，这里不再重复。
                     match &self.phase {
-                        Phase::Home { scanning, .. } => {
-                            ui.label(if *scanning { "🔍 正在搜索电脑…" } else { "🏠 选择要显示的电脑" });
-                        }
                         Phase::Pairing { .. } => {
                             ui.label("🔑 第一次连接：请核对电脑上显示的配对码");
                         }
                         Phase::Failed(e) => {
                             ui.label(egui::RichText::new(format!("⚠ {e}")).color(Color32::from_rgb(0xff, 0x70, 0x70)));
                         }
-                        Phase::Connecting { .. } | Phase::Streaming { .. } => {}
+                        _ => {}
                     }
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui.button("🔍 搜索").clicked() {
-                            action = Some(Action::Scan);
-                        }
-                    });
                 });
             });
         }
@@ -1131,160 +1280,365 @@ impl App {
         };
         if let Some((hosts, scanning)) = home {
             egui::CentralPanel::default().show(ui_root, |ui| {
-                // 与 App 主屏一致：内容限宽居中，宽度跟随窗口。
-                let width = (ui.available_width() * 0.9).min(720.0);
-                // 最近连接一多就要能往下翻（v0.5.7）：窗口固定 900x620 且不可缩放，
-                // 卡片堆到窗口外就再也点不到了。
+                // 与安卓端一致：左右固定 20px 边距，内容最大 720px 居中；
+                // 窗口怎么拉伸，左右边距都不变（不再按可用宽度比例缩放）。
+                let width = (ui.available_width() - 40.0).min(720.0).max(0.0);
                 egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
+                    .auto_shrink([true, true])
                     .show(ui, |ui| {
-                    ui.vertical_centered_justified(|ui| {
+                    // 卡片按自然顺序从上往下堆，不再垂直 justify 拉开——
+                    // 否则窗口拉高时最近连接矩形会被均分留白而撑高。
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
                         ui.set_max_width(width);
-                        ui.add_space(14.0);
+                        ui.add_space(8.0);
 
-                        // —— Hero 渐变卡片（对应 App 首页的 Hero）——
+                        // —— 顶部栏：只留右上角齿轮（顶部不再重复写 Extendo）——
+                        ui.horizontal(|ui| {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                let gear = egui::Button::new(
+                                    egui::RichText::new("⚙")
+                                        .size(20.0)
+                                        .color(TEXT),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(8.0);
+                                if ui.add(gear).on_hover_text("设置").clicked() {
+                                    action = Some(Action::OpenSettings);
+                                }
+                            });
+                        });
+                        ui.add_space(8.0);
+
+                        // —— Hero 渐变卡片（对应安卓 Material3 Hero）——
                         let (hero, _) =
-                            ui.allocate_exact_size(egui::vec2(width, 104.0), egui::Sense::hover());
+                            ui.allocate_exact_size(egui::vec2(width, 120.0), egui::Sense::hover());
                         gradient_rounded(ui, hero, 22.0, BRAND_BLUE, BRAND_VIOLET);
                         ui.scope_builder(
                             egui::UiBuilder::new()
-                                .max_rect(hero.shrink2(egui::vec2(22.0, 14.0))),
+                                .max_rect(hero.shrink2(egui::vec2(24.0, 16.0))),
                             |ui| {
                                 ui.horizontal(|ui| {
                                     ui.label(
                                         egui::RichText::new("🖥")
-                                            .size(34.0)
+                                            .size(38.0)
                                             .color(Color32::WHITE),
                                     );
-                                    ui.add_space(10.0);
+                                    ui.add_space(12.0);
                                     ui.vertical(|ui| {
                                         ui.label(
-                                            egui::RichText::new("把这台电脑用作 Extendo 副屏")
+                                            egui::RichText::new("Extendo")
                                                 .strong()
-                                                .size(17.5)
+                                                .size(20.0)
                                                 .color(Color32::WHITE),
                                         );
+                                        ui.add_space(2.0);
                                         ui.label(
                                             egui::RichText::new(
-                                                "连上后自动全屏，鼠标和键盘直接转发到主机；按 Esc 退出。",
+                                                "连接并镜像或扩展电脑屏幕，支持鼠标、键盘、触控和剪贴板。",
                                             )
-                                            .size(12.5)
+                                            .size(12.0)
                                             .color(Color32::from_white_alpha(217)),
                                         );
                                     });
                                 });
                             },
                         );
-                        ui.add_space(6.0);
+                        ui.add_space(16.0);
 
-                        // —— 手动连接卡片 ——
-                        section_card(ui, "⌨", "手动连接", "输入电脑的 IP 地址，可带端口（默认 52020）", |ui| {
+                        // —— 网络卡（按设计图：发现行 + 手动输入）——
+                        section_card(ui, "📡", "网络", "与电脑处于同一网络", |ui| {
+                            // 搜索状态 + 重新搜索按钮：同一行，按钮靠右（与"网络"标题左对齐的左边距对齐）
                             ui.horizontal(|ui| {
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let scan_btn = egui::Button::new(
+                                        egui::RichText::new(if scanning { "🔄 搜索中…" } else { "🔄 重新搜索" })
+                                            .size(12.5)
+                                            .color(ON_PRIMARY),
+                                    )
+                                    .fill(PRIMARY_CONTAINER)
+                                    .corner_radius(8.0);
+                                    if ui.add(scan_btn).clicked() {
+                                        action = Some(Action::Scan);
+                                    }
+                                });
+                            });
+                            ui.add_space(6.0);
+                            // 发现的电脑：紫圆图标 + 名称(粗) + 地址(灰) + 右箭头
+                            if !hosts.is_empty() {
+                                for host in hosts.clone() {
+                                    let addr = host.address.clone();
+                                    let name = host.name.clone();
+                                    let (row_rect, _row_resp) = ui.allocate_exact_size(
+                                        egui::vec2(ui.available_width(), 54.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let painter = ui.painter_at(row_rect);
+                                    painter.rect_filled(row_rect, 14.0, SURFACE);
+                                    // 紫色圆形图标：固定 34x34，靠左 14px
+                                    let icon_rect = egui::Rect::from_min_size(
+                                        row_rect.min + egui::vec2(14.0, 10.0),
+                                        egui::vec2(34.0, 34.0),
+                                    );
+                                    painter.circle_filled(icon_rect.center(), 17.0, PRIMARY_CONTAINER);
+                                    painter.text(
+                                        icon_rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "🖥",
+                                        egui::FontId::proportional(15.0),
+                                        Color32::WHITE,
+                                    );
+                                    // 文字块：图标右边 12px 开始
+                                    let text_x = icon_rect.max.x + 12.0;
+                                    let text_rect = egui::Rect::from_min_size(
+                                        egui::pos2(text_x, row_rect.min.y + 12.0),
+                                        egui::vec2(row_rect.max.x - text_x - 30.0, 30.0),
+                                    );
+                                    painter.text(
+                                        text_rect.min,
+                                        egui::Align2::LEFT_TOP,
+                                        &name,
+                                        egui::FontId::proportional(15.0),
+                                        TEXT,
+                                    );
+                                    painter.text(
+                                        egui::pos2(text_x, row_rect.min.y + 32.0),
+                                        egui::Align2::LEFT_TOP,
+                                        &addr,
+                                        egui::FontId::proportional(12.5),
+                                        TEXT_DIM,
+                                    );
+                                    // 右箭头：最右边垂直居中
+                                    painter.text(
+                                        egui::pos2(row_rect.max.x - 24.0, row_rect.center().y),
+                                        egui::Align2::RIGHT_CENTER,
+                                        "→",
+                                        egui::FontId::proportional(18.0),
+                                        TEXT_DIM,
+                                    );
+                                    let host_response = ui.interact(row_rect, egui::Id::new((&addr, "discovered")), egui::Sense::click());
+                                    if host_response.clicked() {
+                                        let wired = host_for(&self.book, &addr, &name);
+                                        action = Some(Action::Connect(wired));
+                                    }
+                                    ui.add_space(8.0);
+                                }
+                            }
+                            ui.add_space(4.0);
+                            // 手动输入：标签"电脑地址" + 输入框(带×清空) + 胶囊连接按钮
+                            // 整块左对齐：不受外层 top_down(Align::Center) 的水平居中影响。
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    egui::RichText::new("电脑地址").size(12.0).color(TEXT_DIM),
+                                );
+                                ui.horizontal(|ui| {
+                                // 输入框（右侧内嵌清空按钮）
                                 let edit = ui.add_sized(
-                                    [ui.available_width() - 100.0, 32.0],
+                                    [ui.available_width() - 116.0, 40.0],
                                     egui::TextEdit::singleline(&mut self.manual)
-                                        .hint_text("192.168.1.10"),
+                                        .hint_text("192.168.1.20"),
                                 );
                                 let address = self.manual.trim().to_string();
+                                // 清空 ×
+                                if !self.manual.is_empty() {
+                                    if ui
+                                        .add_sized(
+                                            [24.0, 40.0],
+                                            egui::Button::new(
+                                                egui::RichText::new("✕")
+                                                    .size(13.0)
+                                                    .color(TEXT_DIM),
+                                            )
+                                            .fill(Color32::TRANSPARENT)
+                                            .stroke(egui::Stroke::NONE)
+                                            .corner_radius(8.0),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.manual.clear();
+                                    }
+                                }
                                 let entered =
                                     edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                                let clicked = ui
-                                    .add_enabled(!address.is_empty(), primary_button("连接"))
-                                    .clicked();
-                                if !address.is_empty() && (entered || clicked) {
-                                    action = Some(Action::Connect(host_for(
-                                        &self.book,
-                                        &address,
-                                        "手动输入",
-                                    )));
-                                }
+                                // 胶囊连接按钮推到最右（浅紫底，FilledTonal 风格）
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let conn = egui::Button::new(
+                                        egui::RichText::new("连接")
+                                            .strong()
+                                            .color(if address.is_empty() {
+                                                TEXT_DIM
+                                            } else {
+                                                ON_PRIMARY
+                                            }),
+                                    )
+                                    .fill(if address.is_empty() {
+                                        SURFACE_HIGH
+                                    } else {
+                                        PRIMARY_CONTAINER
+                                    })
+                                    .corner_radius(egui::CornerRadius::same(20))
+                                    .min_size(egui::vec2(72.0, 40.0));
+                                    let clicked = ui.add(conn).clicked();
+                                    if !address.is_empty() && (entered || clicked) {
+                                        action = Some(Action::Connect(host_for(
+                                            &self.book,
+                                            &address,
+                                            "手动输入",
+                                        )));
+                                    }
+                                });
                             });
                             ui.label(
                                 egui::RichText::new(
-                                    "输入 IP 或域名，回车即连。连过的电脑会在下面合成一条，按「上次成功 → IPv4 → IPv6 → 域名」的顺序试。",
+                                    "支持 IPv4、IPv6、域名；端口可省略，外网连接填公网 IPv6 或域名。",
                                 )
-                                .size(12.0)
+                                .size(11.5)
                                 .color(TEXT_DIM),
                             );
+                            });
+                            // 选屏已挪到设置页（齿轮进入），这里不再放按钮。
                         });
 
-                        // —— 最近连接卡片：一台电脑一条（v0.5.6）——
+                        // —— 最近连接卡片：一台电脑一条（按设计图行样式）——
                         let rows = self.book.rows();
                         if !rows.is_empty() {
                             section_card(
                                 ui,
                                 "🕘",
                                 "最近连接",
-                                "一台电脑一条；点一下直接连，「更多」里可以改名或删除",
+                                "点一下直接连接：先试 IPv4，再试 IPv6，最后用域名。",
                                 |ui| {
                                     let mut connect: Option<Host> = None;
                                     let mut forget: Option<String> = None;
                                     for entry in &rows {
                                         let plan = entry.attempt_order();
-                                        let order_text = plan
-                                            .iter()
-                                            .map(|a| a.shown())
-                                            .collect::<Vec<_>>()
-                                            .join(" → ");
-                                        // 地址明细默认收起（v0.6.0），点「▾」展开。
                                         let id = entry.id();
                                         let expanded = self.expanded_addrs.contains(&id);
-                                        ui.horizontal(|ui| {
-                                            let btn = egui::Button::new(
-                                                egui::RichText::new(entry.title()).size(14.0),
-                                            )
-                                            .fill(SURFACE)
-                                            .corner_radius(9.0)
-                                            .min_size(egui::vec2(ui.available_width() - 96.0, 32.0));
-                                            let hint = format!("点击连接，按这个顺序试：{order_text}");
-                                            if ui.add(btn).on_hover_text(&hint).clicked() {
-                                                connect = Some(Host::with_plan(
-                                                    entry
-                                                        .addresses
-                                                        .first()
-                                                        .map(|a| a.value.clone())
-                                                        .unwrap_or_default(),
-                                                    entry.addresses.first().map(|a| a.port).unwrap_or(DEFAULT_PORT),
-                                                    entry.title(),
-                                                    plan.clone(),
-                                                ));
+                                        let title = entry.title().clone();
+                                        // 整行可点（连接），灰底圆角，右侧 ▾ 和 ⋮
+                                        // 锁死行高：窗口拉高时这一行矩形不会被纵向拉伸。
+                                        let (row_rect, _row_resp) = ui.allocate_exact_size(
+                                            egui::vec2(ui.available_width(), 44.0),
+                                            egui::Sense::click(),
+                                        );
+                                        let painter = ui.painter_at(row_rect);
+                                        painter.rect_filled(row_rect, 14.0, SURFACE);
+                                        // 右侧两个按钮区域（先注册 interact，避免被整行连接吞掉）
+                                        let expand_rect = egui::Rect::from_center_size(
+                                            egui::pos2(row_rect.max.x - 58.0, row_rect.center().y),
+                                            egui::vec2(32.0, 36.0),
+                                        );
+                                        let menu_rect = egui::Rect::from_center_size(
+                                            egui::pos2(row_rect.max.x - 22.0, row_rect.center().y),
+                                            egui::vec2(32.0, 36.0),
+                                        );
+
+                                        // 画展开按钮和菜单按钮
+                                        painter.text(
+                                            expand_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            if expanded { "^" } else { "v" },
+                                            egui::FontId::proportional(13.0),
+                                            TEXT_DIM,
+                                        );
+                                        painter.text(
+                                            menu_rect.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "···",
+                                            egui::FontId::proportional(14.0),
+                                            TEXT_DIM,
+                                        );
+
+                                        // 时钟图标 + 标题（画在左侧）
+                                        painter.text(
+                                            egui::pos2(row_rect.min.x + 22.0, row_rect.center().y),
+                                            egui::Align2::CENTER_CENTER,
+                                            "🕘",
+                                            egui::FontId::proportional(20.0),
+                                            PRIMARY_SOFT,
+                                        );
+                                        painter.text(
+                                            egui::pos2(row_rect.min.x + 54.0, row_rect.center().y),
+                                            egui::Align2::LEFT_CENTER,
+                                            &title,
+                                            egui::FontId::proportional(15.0),
+                                            TEXT,
+                                        );
+
+                                        // 交互：展开按钮
+                                        let expand_resp = ui.interact(
+                                            expand_rect,
+                                            egui::Id::new((&id, "expand")),
+                                            egui::Sense::click(),
+                                        );
+                                        if expand_resp.clicked() {
+                                            if expanded {
+                                                self.expanded_addrs.remove(&id);
+                                            } else {
+                                                self.expanded_addrs.insert(id.clone());
                                             }
-                                            let toggle = egui::Button::new(
-                                                egui::RichText::new(if expanded { "▴" } else { "▾" }).size(12.0),
-                                            )
-                                            .fill(SURFACE)
-                                            .corner_radius(9.0);
-                                            if ui
-                                                .add(toggle)
-                                                .on_hover_text(if expanded { "收起地址明细" } else { "展开地址明细" })
-                                                .clicked()
-                                            {
-                                                if expanded {
-                                                    self.expanded_addrs.remove(&id);
-                                                } else {
-                                                    self.expanded_addrs.insert(id.clone());
-                                                }
+                                        }
+
+                                        // 交互：菜单按钮（点击弹出改名/删除）
+                                        let menu_resp = ui.interact(
+                                            menu_rect,
+                                            egui::Id::new((&id, "menu")),
+                                            egui::Sense::click(),
+                                        );
+                                        let menu_open = self.open_menu.as_deref() == Some(id.as_str());
+                                        if menu_resp.clicked() {
+                                            if menu_open {
+                                                self.open_menu = None;
+                                            } else {
+                                                self.open_menu = Some(id.clone());
                                             }
-                                            ui.menu_button(egui::RichText::new("更多").size(12.0), |ui| {
-                                                if ui.button("改名").clicked() {
-                                                    self.renaming =
-                                                        Some((entry.id(), entry.title()));
-                                                    ui.close();
+                                        }
+                                        if menu_open {
+                                            ui.add_space(4.0);
+                                            ui.horizontal(|ui| {
+                                                if ui.button("✏ 改名").clicked() {
+                                                    self.renaming = Some((entry.id(), title.clone()));
+                                                    self.open_menu = None;
                                                 }
-                                                if ui.button("删除这台电脑").clicked() {
+                                                if ui.button("🗑 删除").clicked() {
                                                     forget = Some(entry.id());
-                                                    ui.close();
+                                                    self.open_menu = None;
                                                 }
                                             });
-                                        });
+                                        }
+
+                                        // 交互：左侧文字区（连接）——排除右侧按钮区
+                                        let connect_rect = egui::Rect::from_min_max(
+                                            row_rect.min,
+                                            egui::pos2(expand_rect.min.x, row_rect.max.y),
+                                        );
+                                        let row_response = ui.interact(
+                                            connect_rect,
+                                            egui::Id::new((&id, "row")),
+                                            egui::Sense::click(),
+                                        );
+                                        if row_response.clicked() {
+                                            connect = Some(Host::with_plan(
+                                                entry
+                                                    .addresses
+                                                    .first()
+                                                    .map(|a| a.value.clone())
+                                                    .unwrap_or_default(),
+                                                entry.addresses.first().map(|a| a.port).unwrap_or(DEFAULT_PORT),
+                                                title,
+                                                plan.clone(),
+                                            ));
+                                        }
                                         if expanded {
+                                            ui.add_space(2.0);
                                             ui.label(
                                                 egui::RichText::new(entry.address_line())
                                                     .size(11.5)
                                                     .color(TEXT_DIM),
                                             );
                                         }
-                                        ui.add_space(4.0);
+                                        ui.add_space(8.0);
                                     }
                                     if let Some(id) = forget {
                                         self.book.forget(&id);
@@ -1295,41 +1649,240 @@ impl App {
                                 },
                             );
                         }
+                    });
+                    });
+            });
+        }
 
-                        // —— 发现的电脑卡片 ——
-                        section_card(
-                            ui,
-                            "📡",
-                            "同一网络里的电脑",
-                            if scanning { "正在搜索…" } else { "点击任意一台即可连接" },
-                            |ui| {
-                                if hosts.is_empty() {
+        // —— 设置页（与安卓端布局一致：顶部返回栏 + 卡片列表）——
+        if matches!(self.phase, Phase::Settings) {
+            egui::CentralPanel::default().show(ui_root, |ui| {
+                let width = (ui.available_width() - 40.0).min(720.0).max(0.0);
+                egui::ScrollArea::vertical()
+                    .auto_shrink([true, true])
+                    .show(ui, |ui| {
+                    // 卡片按自然顺序从上往下堆，不再垂直 justify 拉开——
+                    // 否则窗口拉高时最近连接矩形会被均分留白而撑高。
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                        ui.set_max_width(width);
+                        ui.add_space(8.0);
+
+                        // 顶部栏：左侧"设置"标题，右侧返回箭头（按要求）
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new("设置")
+                                    .strong()
+                                    .size(22.0)
+                                    .color(TEXT),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                // 弯曲返回箭头（Material 风格：一条曲线 + 箭头头）
+                                let back = egui::Button::new(
+                                    egui::RichText::new("↩")
+                                        .size(22.0)
+                                        .color(TEXT),
+                                )
+                                .fill(Color32::TRANSPARENT)
+                                .stroke(egui::Stroke::NONE)
+                                .corner_radius(8.0);
+                                if ui.add(back).on_hover_text("返回").clicked() {
+                                    action = Some(Action::BackHome);
+                                }
+                            });
+                        });
+                        ui.add_space(16.0);
+
+                        // —— 分辨率与缩放卡（安卓：单选 + 缩放滑块）——
+                        section_card(ui, "🔍", "分辨率与缩放", "分辨率越低越流畅；缩放越大界面元素越大。", |ui| {
+                            let res_choices = [
+                                (0, "本设备最佳"),
+                                (1, "高（1920 宽）"),
+                                (2, "中（1600 宽）"),
+                                (3, "低（1280 宽）"),
+                            ];
+                            for (value, label) in res_choices {
+                                let selected = self.resolution_choice == value;
+                                let dot = if selected { "● " } else { "○ " };
+                                let clicked = egui::Frame::default()
+                                    .fill(Color32::TRANSPARENT)
+                                    .corner_radius(8.0)
+                                    .inner_margin(egui::Margin::symmetric(10, 4))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(dot)
+                                                    .strong()
+                                                    .color(if selected { ACCENT } else { TEXT_DIM }),
+                                            );
+                                            ui.label(
+                                                egui::RichText::new(label)
+                                                    .color(if selected { TEXT } else { TEXT_DIM }),
+                                            );
+                                        });
+                                    })
+                                    .response
+                                    .clicked();
+                                if clicked {
+                                    self.resolution_choice = value;
+                                }
+                            }
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("缩放").size(13.0));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                     ui.label(
-                                        egui::RichText::new(if scanning {
-                                            "正在搜索，稍等一下…"
-                                        } else {
-                                            "（还没有发现主机；确认电脑端 Extendo 已打开，且和这台电脑在同一网络）"
-                                        })
-                                        .size(13.0)
-                                        .color(TEXT_DIM),
+                                        egui::RichText::new(format!("{}%", (self.scale * 100.0) as i32))
+                                            .size(13.0)
+                                            .color(ACCENT),
                                     );
-                                } else {
-                                    for host in hosts {
+                                });
+                            });
+                            ui.add(egui::Slider::new(&mut self.scale, 1.0..=2.5)
+                                .step_by(0.25)
+                                .text(""));
+                        });
+
+                        // —— 画质卡（安卓：档位单选 + 自定义 fps/码率）——
+                        section_card(ui, "🎛", "画质", "在清晰度和流畅度之间权衡。", |ui| {
+                            let q_choices = [
+                                (0, "自动", "使用电脑的设置"),
+                                (1, "流畅", "60 fps，清晰度均衡"),
+                                (2, "低延迟", "60 fps，帧更小，适合较慢的 WiFi"),
+                                (3, "清晰", "30 fps，最适合文字和图片"),
+                                (4, "自定义", "自选帧率和码率"),
+                            ];
+                            for (value, label, desc) in q_choices {
+                                let selected = self.quality == value;
+                                let clicked = egui::Frame::default()
+                                    .fill(Color32::TRANSPARENT)
+                                    .corner_radius(12.0)
+                                    .inner_margin(egui::Margin::symmetric(10, 6))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                egui::RichText::new(if selected { "● " } else { "○ " })
+                                                    .strong()
+                                                    .color(if selected { ACCENT } else { TEXT_DIM }),
+                                            );
+                                            ui.vertical(|ui| {
+                                                ui.label(
+                                                    egui::RichText::new(label)
+                                                        .strong()
+                                                        .size(14.0)
+                                                        .color(if selected { TEXT } else { TEXT_DIM }),
+                                                );
+                                                ui.label(
+                                                    egui::RichText::new(desc).size(11.5).color(TEXT_DIM),
+                                                );
+                                            });
+                                        });
+                                    })
+                                    .response
+                                    .clicked();
+                                if clicked {
+                                    self.quality = value;
+                                }
+                                ui.add_space(2.0);
+                            }
+                            // 自定义展开
+                            if self.quality == 4 {
+                                ui.add_space(8.0);
+                                ui.label(egui::RichText::new("帧率").size(13.0));
+                                ui.horizontal_wrapped(|ui| {
+                                    for f in [30, 60, 90, 120] {
+                                        let selected = self.custom_fps == f;
                                         let btn = egui::Button::new(
-                                            egui::RichText::new(format!("🖥  {}", host.label()))
-                                                .size(15.0),
+                                            egui::RichText::new(format!("{f} fps"))
+                                                .color(if selected { Color32::WHITE } else { TEXT_DIM }),
                                         )
-                                        .fill(SURFACE)
-                                        .corner_radius(10.0)
-                                        .min_size(egui::vec2(ui.available_width(), 38.0));
+                                        .corner_radius(20.0)
+                                        .min_size(egui::vec2(0.0, 30.0));
+                                        let btn = if selected { btn.fill(ACCENT) } else { btn.fill(SURFACE_HIGH) };
                                         if ui.add(btn).clicked() {
-                                            let wired = host_for(&self.book, &host.address, &host.name);
-                                            action = Some(Action::Connect(wired));
+                                            self.custom_fps = f;
                                         }
                                     }
-                                }
-                            },
-                        );
+                                });
+                                ui.add_space(6.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(egui::RichText::new("码率").size(13.0));
+                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                        ui.label(
+                                            egui::RichText::new(format!("{} Mbit/s", self.custom_bitrate))
+                                                .size(13.0)
+                                                .color(ACCENT),
+                                        );
+                                    });
+                                });
+                                ui.add(egui::Slider::new(&mut self.custom_bitrate, 2..=60).text(""));
+                            }
+                        });
+
+                        // —— 功能卡：开关 + 看哪块屏（核心，与安卓端一致）——
+                        section_card(ui, "⚙", "功能", "连接时生效。", |ui| {
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.set_width(ui.available_width());
+                                toggle_row(ui, "同步剪贴板", "在一台设备上复制，在另一台上粘贴", &mut self.clipboard_sync);
+                                toggle_row(ui, "性能悬浮窗", "显示帧率和带宽", &mut self.show_stats);
+                                toggle_row(ui, "自动重连", "连接中断时自动重试", &mut self.auto_reconnect);
+                                ui.add_space(8.0);
+                                ui.label(egui::RichText::new("看哪块屏").strong().size(14.0));
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new(
+                                        "两个人同时连一台电脑时，一个选主屏、另一个选副屏。电脑只接了一块屏时选「副屏」会自动建一块虚拟屏顶上。",
+                                    )
+                                    .size(12.0)
+                                    .color(TEXT_DIM),
+                                );
+                                ui.add_space(8.0);
+                                let choices = [
+                                    (crate::protocol::SCREEN_AUTO, "自动"),
+                                    (crate::protocol::SCREEN_PRIMARY, "主屏"),
+                                    (crate::protocol::SCREEN_SECONDARY, "副屏"),
+                                ];
+                                let btn_w = (ui.available_width() - 16.0) / 3.0;
+                                ui.horizontal(|ui| {
+                                    for (value, label) in choices {
+                                        let selected = self.wanted_screen == value;
+                                        let btn = egui::Button::new(
+                                            egui::RichText::new(label)
+                                                .strong()
+                                                .color(if selected { Color32::WHITE } else { TEXT_DIM }),
+                                        )
+                                        .corner_radius(8.0)
+                                        .min_size(egui::vec2(btn_w, 36.0));
+                                        let btn = if selected { btn.fill(ACCENT) } else { btn.fill(SURFACE_HIGH) };
+                                        if ui.add_sized([btn_w, 36.0], btn).clicked() {
+                                            self.wanted_screen = value;
+                                        }
+                                    }
+                                });
+                            });
+                        });
+
+                        // —— 关于卡 ——
+                        section_card(ui, "ℹ", "关于", "Extendo 客户端", |ui| {
+                            ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    egui::RichText::new("镜像或扩展另一台电脑的屏幕")
+                                        .size(13.0)
+                                        .color(TEXT),
+                                );
+                                ui.add_space(4.0);
+                                ui.label(
+                                    egui::RichText::new("扩展或镜像你的 Windows 或 Linux 电脑")
+                                        .size(12.0)
+                                        .color(TEXT_DIM),
+                                );
+                                ui.add_space(4.0);
+                                ui.hyperlink_to(
+                                    "GitHub: hanlin1987/extendo-zh",
+                                    "https://github.com/hanlin1987/extendo-zh",
+                                );
+                            });
+                        });
                     });
                     });
             });
@@ -1468,7 +2021,7 @@ impl App {
                         egui::Rect::from_min_max(egui::Pos2::ZERO, egui::Pos2::new(1.0, 1.0)),
                         Color32::WHITE,
                     );
-                    // 整块画面收键鼠（v0.6.1）。以前这里什么都没有，所以观看端
+                    // 整块画面收键鼠（v0.6.1）。以前这里什么都没有，所以客户端
                     // 是纯看的：笔记本接上去只能看画面，动不了主机的指针。
                     let resp = ui.interact(
                         rect,

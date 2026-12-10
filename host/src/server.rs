@@ -1,4 +1,9 @@
-//! Accepts viewers and runs one streaming session at a time.
+//! Accepts viewers and runs one streaming session per screen at a time.
+//!
+//! Takeover is screen-scoped: two viewers on *different* screens (one on the
+//! primary, one on the secondary) stream side by side; a second viewer asking
+//! for a screen that already has a viewer kicks only that screen's current
+//! session, leaving every other screen's viewer untouched.
 
 use std::io::{self, BufReader, BufWriter, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream, UdpSocket};
@@ -238,8 +243,11 @@ fn serve_forever(shared: Arc<Shared>, identity: Arc<tls::Identity>, port: u16) {
 /// exactly one session may extend at a time.
 const EXTEND_SLOT: u8 = 0xFE;
 
-/// Picks the monitor a session will show, claiming it as it goes so two
-/// viewers arriving at the same moment cannot both win the same screen.
+/// Picks the monitor a session will show.
+///
+/// Takeover is screen-scoped: the chosen screen is always claimed for `session`.
+/// If another viewer is already on it, that viewer is kicked first; viewers on
+/// every other screen keep streaming untouched.
 ///
 /// `settings_monitor` is the host-side default (`--monitor`), used only when
 /// the client said "auto" - a viewer's explicit choice always wins.
@@ -298,9 +306,14 @@ fn claim_screen(
             continue;
         }
         seen.push(c);
-        if shared.take_screen(c, session) {
-            return Ok(c);
+        // Kick whoever already has this screen, then claim it for us. A screen
+        // never has to be shared: one client on it at a time, and a new client
+        // wins.
+        if let Some(owner) = shared.screen_owner(c) {
+            kick_session(shared, owner);
         }
+        shared.force_take_screen(c, session);
+        return Ok(c);
     }
     Err(if requested == protocol::SCREEN_SECONDARY && screens.len() < 2 {
         protocol::DENY_NO_SUCH_SCREEN
@@ -324,58 +337,21 @@ fn screen_infos(shared: &Shared, screens: &[ScreenDesc], assigned: u8) -> Vec<pr
         .collect()
 }
 
-/// RAII owner of the single streaming slot. The session id matters: when a
-/// new viewer takes over, the old session may exit seconds later; that late
-/// `Drop` must not clear the new session's slot.
-struct SessionSlot {
-    shared: Arc<Shared>,
-    session: u64,
-}
-
-impl Drop for SessionSlot {
-    fn drop(&mut self) {
-        let _ = self.shared.active_session.compare_exchange(
-            self.session,
-            0,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        );
-    }
-}
-
-/// Remote-desktop style takeover: a newly authenticated viewer always wins.
+/// Kicks a single session off the host so a new client can take its screen.
 ///
 /// The old viewer is first asked to leave with `MSG_BYE`, so it does not
-/// auto-reconnect and immediately take the session back. If it is wedged or
+/// auto-reconnect and immediately take the screen back. If it is wedged or
 /// already dead, its socket is shut down directly. No liveness check and no
 /// user prompt: alive or dead, the old connection goes.
-fn take_over(shared: &Arc<Shared>, session: u64) {
-    let old: Vec<u64> = shared
-        .session_streams
-        .lock()
-        .unwrap()
-        .keys()
-        .copied()
-        .filter(|id| *id != session)
-        .collect();
-    if old.is_empty() {
-        shared.active_session.store(session, Ordering::Release);
-        return;
-    }
-
-    log::info!(
-        "viewer session {session} takes over from {} old connection(s)",
-        old.len()
-    );
-    for id in &old {
-        let _ = shared.command_to(Some(*id), SessionCommand::Takeover);
-    }
+fn kick_session(shared: &Shared, old: u64) {
+    log::info!("kicking session {old} to hand its screen to a new viewer");
+    let _ = shared.command_to(Some(old), SessionCommand::Takeover);
 
     // Give the old session a moment to send BYE and unwind cleanly.
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         let streams = shared.session_streams.lock().unwrap();
-        if old.iter().all(|id| !streams.contains_key(id)) {
+        if !streams.contains_key(&old) {
             break;
         }
         drop(streams);
@@ -384,24 +360,18 @@ fn take_over(shared: &Arc<Shared>, session: u64) {
 
     // Anything still here is dead, wedged, or never got as far as its command
     // thread. Force the socket closed; this also unblocks a stuck TLS write.
-    let mut remaining = Vec::new();
-    for id in &old {
-        let stream = shared
-            .session_streams
-            .lock()
-            .unwrap()
-            .get(id)
-            .and_then(|s| s.try_clone().ok());
-        if let Some(stream) = stream {
-            let _ = stream.shutdown(Shutdown::Both);
-            remaining.push(*id);
-        }
-    }
-    if !remaining.is_empty() {
+    let stream = shared
+        .session_streams
+        .lock()
+        .unwrap()
+        .get(&old)
+        .and_then(|s| s.try_clone().ok());
+    if let Some(stream) = stream {
+        let _ = stream.shutdown(Shutdown::Both);
         let deadline = Instant::now() + Duration::from_secs(1);
         while Instant::now() < deadline {
             let streams = shared.session_streams.lock().unwrap();
-            if remaining.iter().all(|id| !streams.contains_key(id)) {
+            if !streams.contains_key(&old) {
                 break;
             }
             drop(streams);
@@ -409,16 +379,11 @@ fn take_over(shared: &Arc<Shared>, session: u64) {
         }
     }
 
-    // Last resort for a session stuck outside its read loop. Its own
-    // `end_session` is idempotent and cannot clear our slot thanks to the
-    // session-id compare in `SessionSlot`.
-    for id in remaining {
-        shared.sessions.lock().unwrap().remove(&id);
-        shared.session_streams.lock().unwrap().remove(&id);
-        shared.release_session_screens(id);
-        shared.update_status(|s| s.viewers.retain(|v| v.id != id));
-    }
-    shared.active_session.store(session, Ordering::Release);
+    // Last resort for a session stuck outside its read loop.
+    shared.sessions.lock().unwrap().remove(&old);
+    shared.session_streams.lock().unwrap().remove(&old);
+    shared.release_session_screens(old);
+    shared.update_status(|s| s.viewers.retain(|v| v.id != old));
 }
 
 /// Turns a viewer away with a reason it can show the user.
@@ -458,20 +423,13 @@ fn end_session(shared: &Shared, session: u64) {
     }
     shared.release_session_screens(session);
     shared.update_status(|s| s.viewers.retain(|v| v.id != session));
-    // 只有自己仍占着位时才清空；旧会话晚退出不能把新会话的占位清掉。
-    let _ = shared.active_session.compare_exchange(
-        session,
-        0,
-        Ordering::AcqRel,
-        Ordering::Acquire,
-    );
     recompute_keyboard(shared);
     if shared.settings().manage_virtual_display
         && shared.sessions.lock().unwrap().is_empty()
     {
         backend::virtual_display_idle();
     }
-    // 最后一个观看端离开：触发「断开后延迟关闭自动启动的程序」（v0.7.0）。
+    // 最后一个客户端离开：触发「断开后延迟关闭自动启动的程序」（v0.7.0）。
     // 接管时新会话已占位（sessions 非空），不会误报断开。
     if shared.sessions.lock().unwrap().is_empty() {
         crate::autostart::disconnected();
@@ -623,17 +581,9 @@ fn serve(
         })
         .unwrap_or(false);
     authorize(shared, &hello, &name, usb, &stream, &mut tls_writer)?;
-    // v0.6.5：认证通过后按远程桌面语义接管。新连接无条件踢掉旧连接，
-    // 不判断旧连接是死是活，也不弹确认框。旧连接优先收到 MSG_BYE，
-    // 避免它自动重连把新连接再顶掉。
-    take_over(shared, session);
-    let _slot = SessionSlot {
-        shared: shared.clone(),
-        session,
-    };
-    if shared.active_session.load(Ordering::Acquire) != session {
-        anyhow::bail!("{name}: session was taken over by a newer viewer");
-    }
+    // Takeover is decided per-screen below: a new client kicks only the viewer
+    // already on the screen it asked for. Viewers on every other screen keep
+    // streaming untouched (one on the primary, one on the secondary at once).
     // 配对结束、要开始推流了：写改成阻塞（v0.3.39，理由见上面的注释）。
     // 三个句柄都清一遍：真正写密文的是 `tls_writer` 里那个克隆。
     stream.set_write_timeout(None)?;
@@ -690,14 +640,26 @@ fn serve(
     // virtual one and there would be nothing to choose between. "Auto" - and
     // every v6 viewer - keeps the host's own mode, so a single-viewer setup
     // behaves exactly as before.
-    let mode = if hello.screen != protocol::SCREEN_AUTO {
+    let named = hello.screen != protocol::SCREEN_AUTO;
+    let mode = if named {
         Mode::Mirror
     } else {
         settings.mode
     };
-    let screen = if mode == Mode::Mirror {
+    let (mode, screen) = if mode == Mode::Mirror {
         match claim_screen(shared, &screens, settings.monitor.as_deref(), hello.screen, session) {
-            Ok(i) => i,
+            Ok(i) => (Mode::Mirror, i),
+            // Asked for the secondary screen but the desktop has only one
+            // monitor: build a virtual one instead of refusing. This is the
+            // "no physical second screen, make one" path; the virtual display
+            // is torn down when the last viewer leaves (see end_session).
+            Err(protocol::DENY_NO_SUCH_SCREEN) if hello.screen == protocol::SCREEN_SECONDARY => {
+                if let Some(owner) = shared.screen_owner(EXTEND_SLOT) {
+                    kick_session(shared, owner);
+                }
+                shared.force_take_screen(EXTEND_SLOT, session);
+                (Mode::Extend, u8::MAX)
+            }
             Err(deny) => {
                 let why = match deny {
                     protocol::DENY_NO_SUCH_SCREEN => "the host has no such monitor",
@@ -708,23 +670,15 @@ fn serve(
         }
     } else {
         // Extend builds a virtual monitor, and the virtual display driver is
-        // global: two sessions extending at once would fight over it.
-        if !shared.take_screen(EXTEND_SLOT, session) {
-            return refuse(
-                shared,
-                &screens,
-                hello.version,
-                protocol::DENY_SCREEN_BUSY,
-                &mut tls_writer,
-                &name,
-                "a virtual screen is already being added for another viewer",
-            );
+        // global: two sessions extending at once would fight over it. Takeover
+        // is screen-scoped: kick the viewer already on the virtual slot, then
+        // claim it for us.
+        if let Some(owner) = shared.screen_owner(EXTEND_SLOT) {
+            kick_session(shared, owner);
         }
-        u8::MAX
+        shared.force_take_screen(EXTEND_SLOT, session);
+        (Mode::Extend, u8::MAX)
     };
-    if shared.active_session.load(Ordering::Acquire) != session {
-        anyhow::bail!("{name}: session was taken over before capture started");
-    }
     let monitor = if screen == u8::MAX {
         settings.monitor.clone()
     } else {
@@ -775,10 +729,6 @@ fn serve(
         s.save();
     }
     let mut capture = backend::start(&req)?;
-    if shared.active_session.load(Ordering::Acquire) != session {
-        drop(capture);
-        anyhow::bail!("{name}: session was taken over while capture was starting");
-    }
     let frames = capture.frames.clone();
     let input = capture.input.clone();
 
@@ -790,8 +740,8 @@ fn serve(
         None if screen == u8::MAX => "virtual monitor".to_string(),
         None => format!("monitor {screen}"),
     };
-    // 第一个观看端连上：触发「观看端连上时自动启动」（v0.7.0）。接管场景
-    // （旧观看端还挂在列表里）不触发——程序多半还在跑，靠进程检测兜底。
+    // 第一个客户端连上：触发「客户端连上时自动启动」（v0.7.0）。接管场景
+    // （旧客户端还挂在列表里）不触发——程序多半还在跑，靠进程检测兜底。
     let first_viewer = shared.status().viewers.is_empty();
     shared.update_status(|s| {
         s.viewers.push(Viewer {
@@ -827,7 +777,7 @@ fn serve(
     let closed = Arc::new(AtomicBool::new(false));
     // 会话看门狗（v0.3.39）。写改成阻塞之后，一条静默死链能让写线程永远卡在
     // `send` 里：TCP 不会自己报错（对端拔电、WiFi 掉出覆盖范围都不会发 RST），
-    // 而"一个会话一次只服务一个观看端"意味着新连接只能排在 backlog 里等。
+    // 而"一个会话一次只服务一个客户端"意味着新连接只能排在 backlog 里等。
     // 每秒钟检查一次"上一次成功写出密文是多久以前"，超过时限就关 socket，
     // 阻塞的写立刻报错、会话收尾、backlog 里的新连接被接进来。
     //
@@ -1620,7 +1570,7 @@ fn stream_video(
             // the viewer's loss feedback retunes the bitrate). Until its
             // receive port is known the VideoSender holds the first frame —
             // the stream starts at a keyframe, so nothing is lost by
-            // waiting. Legacy viewers (PC观看端) and USB keep the TCP video
+            // waiting. Legacy viewers (PC客户端) and USB keep the TCP video
             // path they have always used.
             //
             // v0.3.9: a viewer whose network never delivered a single
@@ -1904,26 +1854,22 @@ mod takeover_tests {
     use crate::state::Settings;
 
     #[test]
-    fn a_late_old_session_cannot_clear_the_new_slot() {
+    fn a_screen_is_taken_over_but_other_screens_keep_their_owner() {
         let shared = Shared::new(Settings::default());
-        shared.active_session.store(10, Ordering::Release);
-        {
-            // An old session's slot outlives the takeover that installed 11.
-            let _old = SessionSlot {
-                shared: shared.clone(),
-                session: 10,
-            };
-            shared.active_session.store(11, Ordering::Release);
-        }
-        assert_eq!(shared.active_session.load(Ordering::Acquire), 11);
+        // Session 7 owns the primary, session 8 owns the secondary.
+        shared.force_take_screen(0, 7);
+        shared.force_take_screen(1, 8);
+        assert_eq!(shared.screen_owner(0), Some(7));
+        assert_eq!(shared.screen_owner(1), Some(8));
 
-        // Its own slot still releases normally when it is the current owner.
-        {
-            let _new = SessionSlot {
-                shared: shared.clone(),
-                session: 11,
-            };
-        }
-        assert_eq!(shared.active_session.load(Ordering::Acquire), 0);
+        // A new client force-takes the primary; the secondary is untouched.
+        shared.force_take_screen(0, 9);
+        assert_eq!(shared.screen_owner(0), Some(9));
+        assert_eq!(shared.screen_owner(1), Some(8));
+
+        // Ending session 9 releases only its own screen.
+        shared.release_session_screens(9);
+        assert_eq!(shared.screen_owner(0), None);
+        assert_eq!(shared.screen_owner(1), Some(8));
     }
 }

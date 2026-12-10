@@ -22,7 +22,6 @@ fn main() {
 }
 
 fn embed() -> Result<(), String> {
-    let rc = find_rc().ok_or("rc.exe not found (set SMON_RC to its path)")?;
     let out = PathBuf::from(std::env::var("OUT_DIR").map_err(|e| e.to_string())?);
 
     let ico = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/extendo.ico");
@@ -70,9 +69,37 @@ END
     );
 
     let rc_path = out.join("extendo.rc");
-    let res_path = out.join("extendo.res");
     std::fs::write(&rc_path, script).map_err(|e| e.to_string())?;
 
+    // The GNU (MinGW) target links with gcc, which cannot consume the MSVC
+    // .res format that rc.exe produces. Compile the same script with windres
+    // into a COFF object instead; MSVC targets keep using rc.exe.
+    let target = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target == "gnu" {
+        let obj_path = out.join("extendo-res.o");
+        let windres = find_windres().ok_or("windres.exe not found (GNU target)")?;
+        let output = Command::new(&windres)
+            .arg("-J")
+            .arg("rc")
+            .arg("-O")
+            .arg("coff")
+            .arg(&rc_path)
+            .arg(&obj_path)
+            .output()
+            .map_err(|e| format!("running {}: {e}", windres.display()))?;
+        if !output.status.success() {
+            return Err(format!(
+                "windres failed: {}{}",
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        println!("cargo:rustc-link-arg={}", obj_path.display());
+        return Ok(());
+    }
+
+    let rc = find_rc().ok_or("rc.exe not found (set SMON_RC to its path)")?;
+    let res_path = out.join("extendo.res");
     let output = Command::new(&rc)
         .arg("/nologo")
         .arg(format!("/fo{}", res_path.display()))
@@ -128,4 +155,31 @@ fn find_rc() -> Option<PathBuf> {
         }
     }
     best.map(|(_, p)| p)
+}
+
+/// Locates MinGW's resource compiler for the GNU target.
+fn find_windres() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("SMON_WINDRES") {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    // rustup's mingw toolchain ships windres under lib/rustlib/.../bin,
+    // and standalone MinGW sits under C:\ProgramData\mingw64.
+    let mut candidates = vec![
+        Path::new(r"C:\ProgramData\mingw64\mingw64\bin\windres.exe").to_path_buf(),
+        Path::new(r"C:\mingw64\bin\windres.exe").to_path_buf(),
+    ];
+    if let Ok(sysroot) = std::env::var("CARGO_RUSTC_SYSROOT") {
+        candidates.push(
+            Path::new(&sysroot)
+                .join("lib")
+                .join("rustlib")
+                .join("x86_64-pc-windows-gnu")
+                .join("bin")
+                .join("windres.exe"),
+        );
+    }
+    candidates.into_iter().find(|p| p.is_file())
 }

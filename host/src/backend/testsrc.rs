@@ -80,7 +80,7 @@ fn render(w: u32, h: u32, t: u64) -> Frame {
     Frame { width: w, height: h, bgra: buf }
 }
 
-/// 测试源没有屏幕可注入，但把收到的东西记一笔很有用：排查「观看端是不是
+/// 测试源没有屏幕可注入，但把收到的东西记一笔很有用：排查「客户端是不是
 /// 根本没发」时，主机这边有没有这行就是分界线（v0.6.1）。
 #[derive(Default)]
 struct TestSink {

@@ -65,7 +65,7 @@ fn stream(arg: &str) -> Result<()> {
         session.hello.udp_port,
         session.hello.version
     );
-    // 地址表（v0.5.6 观看端）：主机在 server hello 之后会报一次，这里打印出来，
+    // 地址表（v0.5.6 客户端）：主机在 server hello 之后会报一次，这里打印出来，
     // 无头测试就能验证「用 IPv4 连也能拿到 IPv6」这条路真的通了。
     std::thread::sleep(Duration::from_millis(400));
     match session.take_host_addrs() {

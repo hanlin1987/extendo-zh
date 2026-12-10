@@ -264,7 +264,7 @@ pub fn read_host_addrs(payload: &[u8]) -> Option<(String, Vec<(u8, String)>)> {
 
 /// Mouse input, matching the host's trackpad message set.
 ///
-/// v0.4.0：观看端只做观看，不再构造这些事件；定义保留，供主机协议与
+/// v0.4.0：客户端只做观看，不再构造这些事件；定义保留，供主机协议与
 /// 压测工具共用，所以这里显式允许未使用。
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -377,7 +377,7 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 //   u8   flags        bit0 visible / bit1 image / bit2 dragging / bit3 shape
 //   f32  x            **归一化**，0..1 相对这台显示器
 //   f32  y
-//   u16  source_width 显示器像素宽，只用来让观看端按物理大小选取尺寸
+//   u16  source_width 显示器像素宽，只用来让客户端按物理大小选取尺寸
 //   [u16 w][u16 h][u16 hot_x][u16 hot_y][RGBA 预乘]   ← bit1
 //   [u8  shape]                                        ← bit3，永远最后
 //

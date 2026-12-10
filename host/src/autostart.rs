@@ -1,13 +1,13 @@
-//! 观看端连上时自动启动用户配置的程序，最后一个观看端断开后延迟关闭（v0.7.1）。
+//! 客户端连上时自动启动用户配置的程序，最后一个客户端断开后延迟关闭（v0.7.1）。
 //!
-//! 触发点在 server.rs：第一个观看端会话建立时发 `Connected`，最后一个会话
+//! 触发点在 server.rs：第一个客户端会话建立时发 `Connected`，最后一个会话
 //! 收尾（`end_session` 里 `sessions` 已空）时发 `Disconnected`。监督线程
 //! 独立跑在这里，读设置永远是事件时刻的最新值，GUI 改完立即生效。
 //!
 //! 防重复三道闸：
 //! - exe 先查系统里同名进程是否已在运行（tasklist），在跑就跳过；
 //! - 每个条目有 60 秒冷却，连不上进程名的（文档、脚本）也不会被连环拉起；
-//! - 断开关闭有延迟（默认 1 分钟，可自定义），期间又有观看端连上就取消。
+//! - 断开关闭有延迟（默认 1 分钟，可自定义），期间又有客户端连上就取消。
 //!   为防"切换设备"时旧会话收尾与新会话建立之间的瞬间空档，实际等待
 //!   至少 3 秒。
 //!
@@ -72,14 +72,14 @@ pub fn spawn(shared: Arc<Shared>) {
         .expect("spawn autostart thread");
 }
 
-/// 第一个观看端连上了。
+/// 第一个客户端连上了。
 pub fn connected() {
     if let Some(tx) = WORKER.get() {
         let _ = tx.lock().unwrap().send(Msg::Connected);
     }
 }
 
-/// 最后一个观看端离开了。
+/// 最后一个客户端离开了。
 pub fn disconnected() {
     if let Some(tx) = WORKER.get() {
         let _ = tx.lock().unwrap().send(Msg::Disconnected);
@@ -291,7 +291,7 @@ fn resolve_exe(_path: &str) -> Option<PathBuf> {
 }
 
 /// 这些子进程有没有活跃的网络连接（ESTABLISHED 且对端不是本机回环）。
-/// 用来挡住"误杀正在被直连使用的程序"——Extendo 只认自己的观看端，
+/// 用来挡住"误杀正在被直连使用的程序"——Extendo 只认自己的客户端，
 /// 看不见像笔记本直连 Sunshine 这种客户端。
 #[cfg(windows)]
 fn any_active(children: &[Launched]) -> bool {

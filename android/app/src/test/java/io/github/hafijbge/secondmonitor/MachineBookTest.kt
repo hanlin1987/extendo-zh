@@ -6,7 +6,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 「最近连接」的保存逻辑，和 PC 观看端对齐的三件事：
+ * 「最近连接」的保存逻辑，和 PC 客户端对齐的三件事：
  * 名字不能是地址、点一下就记一笔、合并时不能把学到的地址冲掉。
  */
 class MachineBookTest {

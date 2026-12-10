@@ -5,7 +5,7 @@ import org.junit.Assert.assertNull
 import org.junit.Test
 
 /**
- * 手输地址的解析。规则和 PC 观看端 `split_address` 一致。
+ * 手输地址的解析。规则和 PC 客户端 `split_address` 一致。
  * txt:// 已随 v0.6.5 移除，不再有专门分支。
  */
 class ParseManualTest {

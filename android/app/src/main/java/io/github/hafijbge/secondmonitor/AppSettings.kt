@@ -145,7 +145,7 @@ internal const val TEMP_PREFIX = "text:"
 internal fun isRemovedAddress(a: HostAddress): Boolean =
     a.kind == "txt" || (a.kind == "name" && a.value.trim().equals("txt", true))
 
-/** 最多记多少台电脑（和 PC 观看端一样是 20）。 */
+/** 最多记多少台电脑（和 PC 客户端一样是 20）。 */
 internal const val MAX_MACHINES = 20
 
 /**
@@ -173,7 +173,7 @@ internal fun nameIsJustAddress(name: String, addresses: List<HostAddress>): Bool
 /**
  * 把一条记录已有的地址表和这次要试的计划合起来。
  *
- * 规则和 PC 观看端一致：同一个地址只留一条，成功/失败时间取较新的；
+ * 规则和 PC 客户端一致：同一个地址只留一条，成功/失败时间取较新的；
  * 这次实际到达的那条记一次成功。用户在输入框里敲的地址不会冲掉已经学到的
  * IPv6 和域名——那正是「一台机一条」的意义。
  */
@@ -212,7 +212,7 @@ internal fun mergeAddressTable(
 /**
  * 点「连接」的那一刻：这台机已经有记录就把它挪到最前，没有就建一条临时记录。
  *
- * PC 观看端也是这么干的——连不上的地址也留一行，用户返回主页能看见自己刚点过
+ * PC 客户端也是这么干的——连不上的地址也留一行，用户返回主页能看见自己刚点过
  * 什么，而不是「点了没反应，列表里什么都没有」。名字留空，等连上之后由主机
  * 自报的电脑名补上；[model] 是局域网里发现时带过来的电脑名，老版本主机不上报
  * 地址表时，它就是唯一能显示的名字。
@@ -430,7 +430,7 @@ class AppSettings(context: Context) {
             val legacy = savedHosts
             if (legacy.isEmpty()) return emptyList()
             // 老记录的名字可能就是地址（那时候拿地址当名字显示）。洗掉它，
-            // 标题才会让位给主机自报的电脑名——和 PC 观看端迁移后一样。
+            // 标题才会让位给主机自报的电脑名——和 PC 客户端迁移后一样。
             val migrated = legacy.map { h ->
                 val addrs = listOf(HostAddress(addressKind(h.host), h.host, h.port, lastOk = h.usedAt))
                 SavedMachine(
@@ -502,7 +502,7 @@ class AppSettings(context: Context) {
 
     /**
      * 点「连接」那一刻先记一笔：这台机有记录就挪到最前，没有就建一条临时的。
-     * 和 PC 观看端 `note_attempt` 同一套行为。
+     * 和 PC 客户端 `note_attempt` 同一套行为。
      */
     fun noteAttempt(host: String, port: Int, model: String = "") {
         val list = machines

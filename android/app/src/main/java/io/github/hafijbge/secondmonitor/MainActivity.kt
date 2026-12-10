@@ -159,7 +159,7 @@ class MainActivity : ComponentActivity() {
             lastPort = port
             lastHostName = name
         }
-        // v0.5.8: 点下去就记一笔（和 PC 观看端一样）。连不上的地址也留在列表里，
+        // v0.5.8: 点下去就记一笔（和 PC 客户端一样）。连不上的地址也留在列表里，
         // 用户返回主页能看见自己刚点过什么，而不是「点了没反应，列表空着」。
         // 从局域网发现点进来时，顺手把发现的电脑名带上——主机是老版本、不上报
         // 地址表的时候，这就是唯一能显示的名字。
@@ -400,7 +400,7 @@ private fun HomeScreen(
                                                 contentDescription = if (addrOpen) "收起地址明细" else "展开地址明细",
                                             )
                                         }
-                                        // v0.5.8: 换成「更多」菜单，和 PC 观看端一一对应。
+                                        // v0.5.8: 换成「更多」菜单，和 PC 客户端一一对应。
                                         // 以前这里是个一点就删的 ✕，误触一次就丢整条地址表。
                                         Box {
                                             IconButton(onClick = { menuOpen = true }) {
@@ -620,8 +620,6 @@ private fun Hero() {
             )
             Spacer(Modifier.size(12.dp))
             Column {
-                Text("把平板变成第二块屏幕", style = MaterialTheme.typography.titleLarge, color = androidx.compose.ui.graphics.Color.White)
-                Spacer(Modifier.height(4.dp))
                 Text(
                     "扩展或镜像你的 Windows 或 Linux 电脑。支持触控、鼠标、触控板、键盘、文件和剪贴板。",
                     style = MaterialTheme.typography.bodyMedium,

@@ -314,7 +314,7 @@ impl App {
                 pill(ui, "○ 等待设备", p.warn);
                 ui.add_space(6.0);
                 ui.label(
-                    RichText::new("在平板上打开 Extendo，然后点击“连接”。")
+                    RichText::new("在客户端打开 Extendo，然后点击“连接”。")
                         .size(15.0)
                         .color(p.text),
                 );
@@ -386,7 +386,7 @@ impl App {
                     }
                     let reconnect = ui
                         .button("重新连接")
-                        .on_hover_text("立即应用已更改的设置：平板会自动连回来")
+                        .on_hover_text("立即应用已更改的设置：客户端会自动连回来")
                         .clicked();
                     let disconnect = ui
                         .button("断开连接")
@@ -426,7 +426,7 @@ impl App {
                     );
                 } else if status.usb_devices.is_empty() {
                     ui.label(
-                        RichText::new("用 USB 连接平板，并开启 USB 调试。").color(p.muted),
+                        RichText::new("用 USB 连接客户端，并开启 USB 调试。").color(p.muted),
                     );
                 } else {
                     for d in status.usb_devices.iter().filter(|d| !d.wifi) {
@@ -522,7 +522,7 @@ impl App {
                     ui.end_row();
 
                     ui.label("缩放")
-                        .on_hover_text("让平板上的文字和窗口更大");
+                        .on_hover_text("让客户端上的文字和窗口更大");
                     let scale_label = SCALES
                         .iter()
                         .find(|(v, _)| (*v - s.scale).abs() < 0.01)
@@ -540,7 +540,7 @@ impl App {
                     ui.end_row();
 
                     ui.label("帧率")
-                        .on_hover_text("只在平板选“自动”时作为默认值；平板自己选了帧率就以平板为准");
+                        .on_hover_text("只在客户端选「自动」时作为默认值；客户端自己选了帧率就以客户端为准");
                     ui.horizontal(|ui| {
                         for fps in [30, 60, 90, 120] {
                             if ui
@@ -554,8 +554,8 @@ impl App {
                     ui.end_row();
 
                     ui.label("码率上限").on_hover_text(
-                        "0 = 不限制，画面速率完全由平板决定（推荐）。\
-                         设一个数则是一道硬顶：平板要得更多时会被截到这个值，\
+                        "0 = 不限制，画面速率完全由客户端决定（推荐）。\
+                         设一个数则是一道硬顶：客户端要得更多时会被截到这个值，\
                          适合用在带宽吃紧的 WiFi 上。",
                     );
                     let mut bitrate = s.bitrate_mbps;
@@ -579,7 +579,7 @@ impl App {
                 if ui
                     .checkbox(
                         &mut manage,
-                        "仅在平板连接时启用虚拟显示器（推荐）",
+                        "仅在客户端连接时启用虚拟显示器（推荐）",
                     )
                     .on_hover_text(
                         "关闭：虚拟显示器驱动会一直保持开启，可供其他用途使用。",
@@ -592,7 +592,7 @@ impl App {
                     && ui
                         .small_button("改用 Parsec 虚拟显示器驱动")
                         .on_hover_text(
-                            "无需重启驱动即可添加和移除平板屏幕。将下载 Parsec 签名的驱动，\
+                            "无需重启驱动即可添加和移除客户端屏幕。将下载 Parsec 签名的驱动，\
                              Windows 会请求管理员授权。",
                         )
                         .clicked()
@@ -606,7 +606,7 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(
                             RichText::new(format!(
-                                "虚拟显示器尚不支持 {w}×{h}，平板上会出现黑边。"
+                                "虚拟显示器尚不支持 {w}×{h}，客户端上会出现黑边。"
                             ))
                             .size(12.0)
                             .color(p.muted),
@@ -614,7 +614,7 @@ impl App {
                         if ui
                             .small_button(format!("添加 {w}×{h}"))
                             .on_hover_text(
-                                "Windows 会请求管理员授权。完成后请重新连接平板。",
+                                "Windows 会请求管理员授权。完成后请重新连接客户端。",
                             )
                             .clicked()
                         {
@@ -640,7 +640,7 @@ impl App {
                             RichText::new(
                                 "Windows 自身无法新增屏幕，没有虚拟显示器时 Extendo 只能镜像。\
                                  只需安装一次 Parsec 的免费签名虚拟显示器驱动；之后 Extendo 会在\
-                                 平板连接时添加该屏幕，断开后移除，即使 Extendo 崩溃也能清理。",
+                                 客户端连接时添加该屏幕，断开后移除，即使 Extendo 崩溃也能清理。",
                             )
                             .size(12.0)
                             .color(p.muted),
@@ -685,7 +685,7 @@ impl App {
         self.card(ui, "文件", |app, ui| {
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(connected, egui::Button::new("向平板发送文件…"))
+                    .add_enabled(connected, egui::Button::new("向客户端发送文件…"))
                     .clicked()
                 {
                     app.pick_and_send();
@@ -834,9 +834,9 @@ impl App {
             }
             let mut clipboard = s.clipboard;
             if ui
-                .checkbox(&mut clipboard, "与平板同步剪贴板")
+                .checkbox(&mut clipboard, "与客户端同步剪贴板")
                 .on_hover_text(
-                    "默认关闭。打开后两端剪贴板互通：电脑上复制，平板上粘贴（反之亦然）。",
+                    "默认关闭。打开后两端剪贴板互通：电脑上复制，客户端上粘贴（反之亦然）。",
                 )
                 .changed()
             {
@@ -873,14 +873,14 @@ impl App {
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(2.0);
-            // 「观看端连上时自动启动」（v0.7.0）。
+            // 「客户端连上时自动启动」（v0.7.0）。
             ui.label(
-                RichText::new("观看端连上时自动启动")
+                RichText::new("客户端连上时自动启动")
                     .strong()
                     .color(p.text),
             );
             ui.label(
-                RichText::new("平板等观看端连上时按顺序打开；已在运行的 exe 不会重复启动。")
+                RichText::new("客户端连上时按顺序打开；已在运行的 exe 不会重复启动。")
                     .size(12.0)
                     .color(p.muted),
             );
@@ -928,7 +928,7 @@ impl App {
             ui.horizontal(|ui| {
                 let mut close = s.autostart_close;
                 if ui
-                    .checkbox(&mut close, "观看端全部断开后自动关闭上述程序")
+                    .checkbox(&mut close, "客户端全部断开后自动关闭上述程序")
                     .on_hover_text("只关闭由本功能拉起的进程；你事先自己开着的不受影响。\
                                     关闭前会先确认程序没有正在使用的网络连接，\
                                     有人还在用（比如笔记本正连着 Sunshine）就继续等。")
@@ -1164,7 +1164,7 @@ impl App {
             );
             if status.viewer().is_some_and(|v| v.usb) && !status.mirroring.is_empty() {
                 ui.label(
-                    RichText::new("提示：不要镜像正在显示本机画面的平板，否则画面会无限递归。")
+                    RichText::new("提示：不要镜像正在显示本机画面的客户端，否则画面会无限递归。")
                         .size(12.0)
                         .color(p.warn),
                 );
@@ -1332,7 +1332,7 @@ impl App {
             ui.add_space(6.0);
             shortcut_grid(ui, p, mirror::SHORTCUTS);
         });
-        self.card(ui, "平板手势（第二屏幕）", |_, ui| {
+        self.card(ui, "客户端手势（第二屏幕）", |_, ui| {
             shortcut_grid(
                 ui,
                 p,
@@ -1354,7 +1354,7 @@ impl App {
                         "手写笔或鼠标",
                         "直接定位；笔上按钮 = 右键",
                     ),
-                    ("平板上的键盘", "在 PC 上输入"),
+                    ("客户端上的键盘", "在 PC 上输入"),
                 ],
             );
         });
@@ -1365,7 +1365,7 @@ impl App {
                 &[
                     (
                         "将文件拖到窗口上",
-                        "发送到已连接的平板",
+                        "发送到已连接的客户端",
                     ),
                     ("点击 WiFi 地址", "复制该地址"),
                 ],
@@ -1394,14 +1394,14 @@ impl App {
             });
             ui.label(
                 RichText::new(
-                    "新的 WiFi 平板需先在此处允许，且平板上应显示相同的配对码。\
+                    "新的 WiFi 客户端需先在此处允许，且客户端上应显示相同的配对码。\
                      若配对码不一致，可能存在中间人攻击：请拒绝。",
                 )
                 .size(12.0)
                 .color(p.muted),
             );
             ui.add_space(8.0);
-            ui.label(RichText::new("受信任的平板").strong().color(p.text));
+            ui.label(RichText::new("受信任的客户端").strong().color(p.text));
             if settings.trusted_devices.is_empty() {
                 ui.label(
                     RichText::new("暂无。USB 连接始终被允许。")
@@ -1423,7 +1423,7 @@ impl App {
             if ui
                 .checkbox(
                     &mut usb_only,
-                    "仅 USB：关闭网络端口（WiFi 平板将无法连接）",
+                    "仅 USB：关闭网络端口（WiFi 客户端将无法连接）",
                 )
                 .changed()
             {
@@ -1450,7 +1450,7 @@ impl App {
         egui::Modal::new(egui::Id::new("pairing")).show(ctx, |ui| {
             ui.set_width(360.0);
             ui.label(
-                RichText::new("允许此平板连接？")
+                RichText::new("允许此客户端连接？")
                     .size(20.0)
                     .strong()
                     .color(p.text),
@@ -1463,7 +1463,7 @@ impl App {
             );
             ui.label(RichText::new(format!("来自 {}，通过 WiFi", req.address)).color(p.muted));
             ui.add_space(10.0);
-            ui.label(RichText::new("请确认平板显示以下配对码：").color(p.text));
+            ui.label(RichText::new("请确认客户端显示以下配对码：").color(p.text));
             ui.label(
                 RichText::new(&status.pairing_code)
                     .font(FontId::monospace(30.0))
@@ -1554,7 +1554,7 @@ impl App {
         let shared = self.shared.clone();
         std::thread::spawn(move || {
             if let Some(paths) = rfd::FileDialog::new()
-                .set_title("向平板发送文件")
+                .set_title("向客户端发送文件")
                 .pick_files()
             {
                 shared.command(SessionCommand::SendFiles(paths));

@@ -39,7 +39,7 @@ pub struct Host {
     pub address: String,
     pub port: u16,
     pub name: String,
-    /// 按尝试顺序排好的入口（v0.5.6 观看端）：IPv4 / IPv6 / 域名可以同时有。
+    /// 按尝试顺序排好的入口（v0.5.6 客户端）：IPv4 / IPv6 / 域名可以同时有。
     pub addresses: Vec<HostAddress>,
 }
 
@@ -299,7 +299,7 @@ pub struct Session {
     pub peer: String,
     pub port: u16,
     pub peer_name: String,
-    /// 主机自报的地址表（v0.5.6 观看端）：`(电脑名, [(family, 地址)])`。
+    /// 主机自报的地址表（v0.5.6 客户端）：`(电脑名, [(family, 地址)])`。
     /// 读线程收到就填一次，GUI 取走写进「最近连接」。
     host_addrs: Arc<Mutex<Option<(String, Vec<(u8, String)>)>>>,
 }
@@ -407,7 +407,7 @@ pub fn connect(host: &Host, name: &str, hello: &ClientHello) -> Result<Session> 
 
     // Hello first (the host reads it right after the handshake).
     {
-        // 顺带要求主机把它的地址表发过来（v0.5.6 观看端起）：不带这个 flag 的
+        // 顺带要求主机把它的地址表发过来（v0.5.6 客户端起）：不带这个 flag 的
         // 旧客户端永远收不到那条消息，所以旧主机不会多发东西。
         let mut hello = hello.clone();
         hello.flags |= protocol::FLAG_WANT_ADDRS;
@@ -442,7 +442,7 @@ pub fn connect(host: &Host, name: &str, hello: &ClientHello) -> Result<Session> 
     let hello = protocol::read_server_hello(&mut reader, &mut screens).map_err(|e| {
         early_drop(format!(
             "主机收下了连接，但没能开始发送画面：主机端采集屏幕失败。\
-             常见原因是已有另一路副屏/投屏正在采集（平板还连着、或 WireView/Parsec 在跑），\
+             常见原因是已有另一路画面正在采集（另一台设备还连着、或 WireView/Parsec 在跑），\
              或虚拟显示器没就绪。请看主机端 Extendo 的「活动日志」里 cannot capture 那行（{e}）"
         ))
     })?;
@@ -574,7 +574,7 @@ pub fn connect(host: &Host, name: &str, hello: &ClientHello) -> Result<Session> 
     // 指针独立通道（v0.4.5）：一个槽 + 一个计数器，读线程写、GUI 读。
     let cursor = Arc::new(Mutex::new(None));
     let cursor_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
-    // 主机上报的地址表（v0.5.6 观看端）：读线程填一次，GUI 取走。
+    // 主机上报的地址表（v0.5.6 客户端）：读线程填一次，GUI 取走。
     let host_addrs: Arc<Mutex<Option<(String, Vec<(u8, String)>)>>> = Arc::new(Mutex::new(None));
 
     // TCP video frames are skipped only once UDP video is actually
@@ -922,7 +922,7 @@ fn read_loop(
                     }
                 }
                 MSG_RESIZE => {}
-                // 主机自报的地址表（v0.5.6 观看端）：紧接着 server hello 来一条，
+                // 主机自报的地址表（v0.5.6 客户端）：紧接着 server hello 来一条，
                 // GUI 取走后写进「最近连接」，补齐从没用过的那一族。
                 MSG_HOST_ADDRS => {
                     if let Some((name, list)) = protocol::read_host_addrs(&msg.payload) {

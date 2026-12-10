@@ -22,7 +22,6 @@ fn main() {
 }
 
 fn embed() -> Result<(), String> {
-    let rc = find_rc().ok_or("rc.exe not found (set SMON_RC to its path)")?;
     let out = PathBuf::from(std::env::var("OUT_DIR").map_err(|e| e.to_string())?);
 
     let ico = Path::new(env!("CARGO_MANIFEST_DIR")).join("../assets/viewer.ico");
@@ -52,11 +51,11 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "Extendo"
-      VALUE "FileDescription", "Extendo - 副屏观看端"
+      VALUE "FileDescription", "Extendo - 副屏客户端"
       VALUE "FileVersion", "{version}"
       VALUE "InternalName", "extendo-viewer"
       VALUE "OriginalFilename", "extendo-viewer.exe"
-      VALUE "ProductName", "Extendo 副屏观看端"
+      VALUE "ProductName", "Extendo 副屏客户端"
       VALUE "ProductVersion", "{version}"
     END
   END
@@ -70,9 +69,36 @@ END
     );
 
     let rc_path = out.join("extendo-viewer.rc");
-    let res_path = out.join("extendo-viewer.res");
     std::fs::write(&rc_path, script).map_err(|e| e.to_string())?;
 
+    // GNU (MinGW) target links with gcc, which cannot consume the MSVC .res
+    // format rc.exe produces. Compile with windres into a COFF object instead.
+    let target = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if target == "gnu" {
+        let obj_path = out.join("extendo-viewer-res.o");
+        let windres = find_windres().ok_or("windres.exe not found (GNU target)")?;
+        let output = Command::new(&windres)
+            .arg("-J")
+            .arg("rc")
+            .arg("-O")
+            .arg("coff")
+            .arg(&rc_path)
+            .arg(&obj_path)
+            .output()
+            .map_err(|e| format!("running {}: {e}", windres.display()))?;
+        if !output.status.success() {
+            return Err(format!(
+                "windres failed: {}{}",
+                String::from_utf8_lossy(&output.stdout).trim(),
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+        println!("cargo:rustc-link-arg={}", obj_path.display());
+        return Ok(());
+    }
+
+    let rc = find_rc().ok_or("rc.exe not found (set SMON_RC to its path)")?;
+    let res_path = out.join("extendo-viewer.res");
     let output = Command::new(&rc)
         .arg("/nologo")
         .arg(format!("/fo{}", res_path.display()))
@@ -128,4 +154,19 @@ fn find_rc() -> Option<PathBuf> {
         }
     }
     best.map(|(_, p)| p)
+}
+
+/// Locates MinGW's resource compiler for the GNU target.
+fn find_windres() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("SMON_WINDRES") {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let candidates = [
+        Path::new(r"C:\ProgramData\mingw64\mingw64\bin\windres.exe").to_path_buf(),
+        Path::new(r"C:\mingw64\bin\windres.exe").to_path_buf(),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
 }
