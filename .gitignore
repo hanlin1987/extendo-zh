@@ -1,0 +1,23 @@
+# 构建产物与缓存
+host/target/
+viewer/target/
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+target/
+**/build/
+**/.kotlin/
+.gradle/
+.idea/
+dist/
+mirror-engine/
+
+# 日志与密钥（含个人隐私，绝不入库）
+*.log
+*.keystore
+*.jks
+adbkey
+adbkey.pub
+**/项目记忆/
+**/签名与配对/

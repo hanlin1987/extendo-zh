@@ -1,0 +1,26 @@
+Extendo v0.5.7 三端校验
+======================
+
+Extendo-v0.5.7-PC主机.exe
+  MD5   079F50C12CD45B726A9F3CDF8A0D1BC0
+  大小  10,611,712 字节
+
+Extendo-v0.5.7-PC观看端.exe
+  MD5   5BD43784DD586B724497F79280E3A472
+  大小  9,808,384 字节
+
+Extendo-v0.5.7-安卓.apk
+  MD5   42C578CAA9B7886AF4082C1E7DD605D4
+  大小  1,240,691 字节
+
+Extendo-v0.5.7-三端使用说明.txt
+  MD5   FBD8F3447597A93ECA0F01E317EDECAC
+  大小  6,146 字节
+
+v0.5.7-单客户端与失败页-工作逻辑.md
+  MD5   D4F912F7B4FE7508FC196CE8940D7097
+  大小  8,345 字节
+
+压缩包
+  MD5   A950AB3B37C4873CC06CF5A4CEC8C712
+  大小  10,477,630 字节

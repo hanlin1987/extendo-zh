@@ -1,0 +1,25 @@
+Extendo v0.6.10 安卓端 校验信息
+================================
+
+安卓 APK：Extendo-v0.6.10-安卓.apk
+大小：1276835 字节
+MD5：73e2418f42de82cc98cad054867a9fd9
+
+版本：versionCode 6010 / versionName 0.6.10
+包名：io.github.hafijbge.extendo
+
+单测：36/36 全过（5+4+13+5+2+7，0 失败 0 错误）
+编译：gradle assembleRelease，BUILD SUCCESSFUL
+dex 验证：新文案「箭头自动出现」在；v0.6.9 旧文案「画面上不显示指针」已移除。
+
+本次改动（仅安卓端）：
+- 触控模式箭头改智能显隐：触摸引起的指针更新（手指按着 / 刚跟到触点，
+  含延迟单击补发）隐藏箭头；时间窗（1 秒）之外的 MSG_CURSOR——物理鼠标
+  在电脑上动——照常显示箭头。InputController 新增 cursorHiddenByTouch()
+  （scrollTouching + lastTouchMoveAt，SystemClock.elapsedRealtime 计时）。
+- StreamActivity.onCursor 触控分支加 cursorHiddenByTouch() 条件；
+  切进触控模式时仍主动抹掉残留箭头（主机静止不发 MSG_CURSOR）。
+- 「触控板」「鼠标」模式不受影响，始终显示箭头。
+- 设置页 SCROLL 文案、AppSettings 枚举文档同步更新。
+
+主机端、PC 观看端仍为 v0.6.5，无需更换。

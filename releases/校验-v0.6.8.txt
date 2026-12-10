@@ -1,0 +1,24 @@
+Extendo v0.6.8 安卓端 校验信息
+================================
+
+文件：Extendo-v0.6.8-安卓.apk
+大小：1276839 字节
+MD5 ：3a57103ddcbca7c5a16c2843c900239f
+版本：versionCode 6008 / versionName 0.6.8
+包名：io.github.hafijbge.extendo
+minSdk：24（Android 7.0 及以上）/ targetSdk：35
+
+更新包：Extendo-v0.6.8-安卓更新包.zip（内含 apk + 本说明 + 本校验文件）
+
+本次改动（仅安卓端）：
+- 「触控」（SCROLL）模式改为原生触摸注入：InputController.onTouch 里 SCROLL
+  与 TOUCH 同走 touchscreen()（sendTouch → 主机 InjectTouchInput），指针完全
+  不动，滚动/点击落在手指所在窗口。
+- 删除不再使用的滚轮模拟代码：scrollTouch/onScrollTap/startFling/stopFling、
+  滚动手势状态字段、DOUBLE_TAP_MS 常量。
+- 双击放大 / 长按菜单 / 双指捏合由 Windows 与应用原生处理（浏览器支持最完整，
+  个别桌面程序可能不响应某个手势）。
+- AppSettings 注释、MainActivity 设置页文案同步为「指针不动」描述。
+- JVM 单测 36/36 全过；dex 确认新文案在、旧「指针就跟到触点」文案已无。
+
+主机端 0.6.5 / PC 观看端 0.6.5 本次未改动。

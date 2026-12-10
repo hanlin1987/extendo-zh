@@ -1,0 +1,19 @@
+Extendo v0.6.7 安卓端 校验信息
+================================
+
+文件：Extendo-v0.6.7-安卓.apk
+大小：1276839 字节
+MD5 ：f2db79369e503913e1a4894f7918317e
+版本：versionCode 6007 / versionName 0.6.7
+包名：io.github.hafijbge.extendo
+minSdk：24（Android 5.0 不可用，需 7.0 及以上）/ targetSdk：35
+
+本次改动（仅安卓端）：
+- 触控（SCROLL）模式 ACTION_DOWN 增加 sendMouseMoveTo(nx,ny)，指针跟到触点，
+  滚动/点击/右键落在手指位置；MOVE 阶段不动指针，落点稳定。
+- InputMode 新增 DEFAULT=SCROLL 单一常量，AppSettings / InputController /
+  StreamActivity 三处默认值统一引用它（启动默认触控，可单测）。
+- 设置页「输入」说明补充「手指落下指针就跟到触点，点哪滑哪」。
+- InputModeTest 新增启动默认与顺序断言，JVM 单测 36/36 通过。
+
+主机端 0.6.5 / PC 观看端 0.6.5 本次未改动。

@@ -1,0 +1,20 @@
+校验（v0.6.1，2026-12-03）
+============================
+
+Extendo-v0.5.9-PC主机.exe（未改动，沿用）
+  见 校验-v0.5.9.txt
+
+Extendo-v0.6.1-PC观看端.exe
+  MD5   63D64CDB4F5E55E6083836B6D40513DD
+  大小  9,843,712 字节
+  版本  0.6.1
+  改动  TLS 握手前剥掉 txt:// 记号（修「bad host name」）
+
+Extendo-v0.6.1-安卓.apk
+  MD5   9AA87FEE010492F15B7CAEF06414495A
+  大小  1,276,839 字节
+  版本  versionCode 6001 / versionName 0.6.1
+  改动  手输 txt:// 地址整串解析（修「Unable to resolve host "txt"」）；
+        txt:// 主机不再对记号本身问 DNS 兜底；TLS SNI 去前缀
+
+测试：观看端 cargo test 29/29，安卓 JVM 单测 37/37。

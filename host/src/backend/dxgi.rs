@@ -1,0 +1,2107 @@
+//! Windows backend: DXGI Desktop Duplication for capture, SendInput for touch.
+//!
+//! Windows has no public API to create a monitor, so extend mode adds one
+//! through a virtual display driver (Parsec VDD, see parsec.rs, or Virtual
+//! Display Driver, see vdd.rs) and otherwise streams an existing non-primary
+//! monitor.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use anyhow::{anyhow, bail, Context, Result};
+use rayon::prelude::*;
+use windows::core::{Interface, PCWSTR};
+use windows::Win32::Foundation::{HMODULE, RECT};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
+    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
+    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+};
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
+    IDXGIResource, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
+    DXGI_OUTDUPL_FRAME_INFO,
+};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+    MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
+    MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+};
+use windows::Win32::UI::Input::Pointer::{
+    InjectTouchInput, InitializeTouchInjection, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
+    POINTER_FLAG_INRANGE, POINTER_FLAG_PRIMARY, POINTER_FLAG_UPDATE, POINTER_FLAG_UP,
+    POINTER_FLAGS, POINTER_INFO, POINTER_TOUCH_INFO, TOUCH_FEEDBACK_NONE,
+};
+use windows::Win32::Graphics::Gdi::{
+    CreateCompatibleDC, DeleteDC, DeleteObject, GetDIBits, GetObjectW, BITMAP, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HBITMAP,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetCursorInfo, GetForegroundWindow, GetGUIThreadInfo, GetIconInfo, GetSystemMetrics,
+    GetWindowThreadProcessId, LoadCursorW, CURSORINFO, CURSOR_SHOWING, CURSOR_SUPPRESSED,
+    GUITHREADINFO, GUI_INMOVESIZE, HCURSOR, ICONINFO, PT_TOUCH, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+};
+use windows::Win32::Foundation::POINT;
+use windows::Win32::System::SystemInformation::GetTickCount;
+
+use super::{parsec, vdd};
+use super::{
+    Capture, CaptureRequest, CursorImage, CursorShape, CursorUpdate, Frame, FrameSlot, InputSink,
+    Mode, ScreenDesc,
+};
+use crate::protocol::{MouseButton, MouseEvent, Touch, TouchAction};
+
+struct OutputInfo {
+    adapter: IDXGIAdapter1,
+    output: IDXGIOutput1,
+    name: String,
+    rect: RECT,
+}
+
+impl OutputInfo {
+    fn is_primary(&self) -> bool {
+        self.rect.left == 0 && self.rect.top == 0
+    }
+    fn width(&self) -> u32 {
+        (self.rect.right - self.rect.left) as u32
+    }
+    fn height(&self) -> u32 {
+        (self.rect.bottom - self.rect.top) as u32
+    }
+}
+
+fn enumerate_outputs() -> Result<Vec<OutputInfo>> {
+    let mut out = Vec::new();
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
+        for a in 0.. {
+            let adapter = match factory.EnumAdapters1(a) {
+                Ok(adapter) => adapter,
+                Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                Err(e) => return Err(e.into()),
+            };
+            for o in 0.. {
+                let output = match adapter.EnumOutputs(o) {
+                    Ok(output) => output,
+                    Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+                    Err(e) => return Err(e.into()),
+                };
+                let desc = output.GetDesc()?;
+                if !desc.AttachedToDesktop.as_bool() {
+                    continue;
+                }
+                let len = desc.DeviceName.iter().position(|&c| c == 0).unwrap_or(32);
+                out.push(OutputInfo {
+                    adapter: adapter.clone(),
+                    output: output.cast()?,
+                    name: String::from_utf16_lossy(&desc.DeviceName[..len]),
+                    rect: desc.DesktopCoordinates,
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+pub fn list_monitors() -> Result<Vec<String>> {    Ok(enumerate_outputs()?
+        .iter()
+        .enumerate()
+        .map(|(i, o)| {
+            format!(
+                "{i}: {} {}x{} at ({}, {}){}",
+                o.name,
+                o.width(),
+                o.height(),
+                o.rect.left,
+                o.rect.top,
+                if o.is_primary() { " primary" } else { "" }
+            )
+        })
+        .collect())
+}
+
+/// Monitors in enumeration order, which is the order `CaptureRequest::monitor`
+/// indexes into (`--list` prints the same sequence).
+pub fn screens() -> Result<Vec<ScreenDesc>> {
+    Ok(enumerate_outputs()?
+        .iter()
+        .map(|o| ScreenDesc {
+            width: o.width(),
+            height: o.height(),
+            primary: o.is_primary(),
+        })
+        .collect())
+}
+
+/// Dev diagnostic (`--dup-test`): how many duplicators will one output hand
+/// out at the same time?
+///
+/// The retry loop in `start` below assumes "one per output, held by whichever
+/// app got there first". That belief came from an older Windows, and Sunshine
+/// and Extendo do share a screen in practice, so measure it instead. Each
+/// attempt builds its own D3D11 device, which is exactly what a second session
+/// would do.
+pub fn dup_test() -> Result<Vec<String>> {
+    let outputs = enumerate_outputs()?;
+    let target = outputs.first().ok_or_else(|| anyhow!("no monitors found"))?;
+    let mut lines = vec![format!(
+        "output 0: {} {}x{}",
+        target.name,
+        target.width(),
+        target.height()
+    )];
+    let mut held: Vec<IDXGIOutputDuplication> = Vec::new();
+    for i in 1..=3u32 {
+        let attempt = unsafe {
+            let mut device = None;
+            let mut context = None;
+            D3D11CreateDevice(
+                &target.adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .context("D3D11CreateDevice")?;
+            let dev = device.ok_or_else(|| anyhow!("no D3D11 device"))?;
+            target.output.DuplicateOutput(&dev)
+        };
+        match attempt {
+            Ok(dup) => {
+                lines.push(format!("duplicator #{i} on its own device: OK"));
+                held.push(dup);
+            }
+            Err(e) => lines.push(format!(
+                "duplicator #{i} on its own device: FAILED 0x{:08X} {}",
+                e.code().0 as u32,
+                e.message()
+            )),
+        }
+    }
+    lines.push(format!("{} duplicator(s) still held", held.len()));
+    if held.is_empty() {
+        lines.push(
+            "hint: 0x8000FFFF on every attempt almost always means this runs in an RDP \
+             session - desktop duplication is unavailable over Remote Desktop. Run it \
+             while logged in at the machine itself."
+                .to_string(),
+        );
+    }
+    Ok(lines)
+}
+
+/// Everything the pointer handling depends on, one line per monitor: the
+/// desktop rect, the orientation Windows reports for the panel, and the
+/// rotation DXGI hands to duplication. The last one is what decides whether
+/// frames arrive already turned and whether the pointer coordinates still
+/// describe the unturned desktop.
+/// Dev helper: plug in a Parsec virtual display, rotate it both ways and
+/// report what the driver actually did. `--rotate-test`.
+pub fn rotate_test() -> Result<Vec<String>> {
+    let mut lines = Vec::new();
+    let mut line = |s: String| {
+        println!("{s}");
+        lines.push(s);
+    };
+    if !parsec::installed() {
+        anyhow::bail!("Parsec Virtual Display Driver is not installed");
+    }
+    line(format!(
+        "adding a virtual display for a portrait 1080x1726 tablet..."
+    ));
+    let display = parsec::add(1080, 1726, |name| find_output(name).is_some())?;
+    let name = display.name().to_string();
+    match find_output(&name) {
+        Some(t) => line(format!(
+            "fresh display {name}: desktop {}x{}",
+            t.width(),
+            t.height()
+        )),
+        None => line(format!("fresh display {name}: not found on the desktop")),
+    }
+    // Tablet landscape: the portrait monitor has to turn.
+    if let Some(t) = find_output(&name) {
+        let ok = orient_to_tablet(&t, 1726, 1080);
+        let now = find_output(&name);
+        line(format!(
+            "orient to landscape (tablet 1726x1080): called={ok}, now {}x{}",
+            now.as_ref().map(|t| t.width()).unwrap_or(0),
+            now.as_ref().map(|t| t.height()).unwrap_or(0),
+        ));
+    }
+    // And back to portrait.
+    if let Some(t) = find_output(&name) {
+        let ok = orient_to_tablet(&t, 1080, 1726);
+        let now = find_output(&name);
+        line(format!(
+            "orient to portrait (tablet 1080x1726): called={ok}, now {}x{}",
+            now.as_ref().map(|t| t.width()).unwrap_or(0),
+            now.as_ref().map(|t| t.height()).unwrap_or(0),
+        ));
+    }
+    drop(display);
+    line("virtual display removed".into());
+    Ok(lines)
+}
+
+/// Turns "show window contents while dragging" back on when it is off.
+///
+/// With it off, Windows paints only a dashed outline while a window is being
+/// dragged and repaints once on release: a remote viewer therefore sees the
+/// window jump at the end and nothing in between, which looks exactly like a
+/// broken screen stream. The preference is per user and performance "tweaks"
+/// commonly switch it off, so check and fix it once at startup.
+pub fn ensure_drag_full_windows() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SPI_GETDRAGFULLWINDOWS,
+        SPI_SETDRAGFULLWINDOWS, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    unsafe {
+        // A Win32 BOOL is a plain 4-byte int; taking an i32 here avoids the
+        // BOOL type (which lives in a different module across windows crate
+        // releases).
+        let mut on: i32 = 0;
+        let got = SystemParametersInfoW(
+            SPI_GETDRAGFULLWINDOWS,
+            0,
+            Some(&mut on as *mut i32 as *mut std::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+        if got.is_err() || on != 0 {
+            return;
+        }
+        match SystemParametersInfoW(
+            SPI_SETDRAGFULLWINDOWS,
+            1,
+            None,
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        ) {
+            Ok(()) => log::info!(
+                "turned on \u{201c}show window contents while dragging\u{201d}: a dragged window now moves live on the remote screen instead of jumping on release"
+            ),
+            Err(e) => log::warn!("could not turn on live window dragging: {e}"),
+        }
+    }
+}
+
+pub fn diag() -> Result<Vec<String>> {    use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+
+    let mut lines = Vec::new();
+    for (i, o) in enumerate_outputs()?.iter().enumerate() {
+        let mut line = format!(
+            "{i}: {} desktop {}x{} at ({}, {}){}",
+            o.name,
+            o.width(),
+            o.height(),
+            o.rect.left,
+            o.rect.top,
+            if o.is_primary() { " primary" } else { "" }
+        );
+
+        // Windows' own idea of how the panel is turned (0/90/180/270).
+        let mut name: Vec<u16> = o.name.encode_utf16().collect();
+        name.push(0);
+        let mut dm = DEVMODEW::default();
+        dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+        let ok = unsafe {
+            EnumDisplaySettingsW(
+                windows::core::PCWSTR(name.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut dm,
+            )
+        };
+        if ok.as_bool() {
+            // Printer and display fields share one union in DEVMODEW.
+            let orientation = unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 };
+            line.push_str(&format!(
+                " | windows-mode {}x{} orientation {} (0/1/2/3 = 0/90/180/270)",
+                dm.dmPelsWidth, dm.dmPelsHeight, orientation
+            ));
+        } else {
+            line.push_str(" | windows-mode unknown");
+        }
+
+        // What duplication reports; this is what the capture path uses.
+        match Duplicator::new(o, false, None) {
+            Ok(d) => {
+                let desc = unsafe { d.dup.GetDesc() };
+                line.push_str(&format!(
+                    " | dxgi-rotation {} (1=none 2=90 3=180 4=270) dxgi-mode {}x{}",
+                    desc.Rotation.0, desc.ModeDesc.Width, desc.ModeDesc.Height
+                ));
+            }
+            Err(e) => line.push_str(&format!(
+                " | dxgi-rotation unavailable while Extendo is capturing ({e:#})"
+            )),
+        }
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
+fn find_output(device: &str) -> Option<OutputInfo> {
+    enumerate_outputs()
+        .ok()?
+        .into_iter()
+        .find(|o| o.name == device)
+}
+
+/// Windows' own rotation for a monitor: 0/1/2/3 for 0°/90°/180°/270°.
+fn windows_orientation(device: &str) -> Option<u32> {
+    use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS};
+    let name: Vec<u16> = device.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut dm = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let ok = unsafe {
+        EnumDisplaySettingsW(
+            windows::core::PCWSTR(name.as_ptr()),
+            ENUM_CURRENT_SETTINGS,
+            &mut dm,
+        )
+    };
+    ok.as_bool()
+        .then(|| unsafe { dm.Anonymous1.Anonymous2.dmDisplayOrientation.0 })
+}
+
+/// Turns the monitor picked for the tablet upright (or back) so the desktop
+/// matches the tablet's current shape: stand the tablet up and the monitor
+/// goes portrait, lay it down and it goes landscape. The picture then fills
+/// the screen without bars, with no manual display settings. Only ever
+/// touches the monitor chosen for the tablet, never the primary one.
+/// Returns true when the desktop layout changed.
+fn orient_to_tablet(target: &OutputInfo, tablet_w: u32, tablet_h: u32) -> bool {
+    use windows::Win32::Graphics::Gdi::{
+        ChangeDisplaySettingsExW, CDS_UPDATEREGISTRY, DISP_CHANGE_SUCCESSFUL,
+        DM_DISPLAYORIENTATION, DM_PELSWIDTH, DM_PELSHEIGHT, DMDO_270, DMDO_90, DMDO_DEFAULT,
+        ENUM_CURRENT_SETTINGS, DEVMODEW, EnumDisplaySettingsW,
+    };
+    if tablet_w == 0 || tablet_h == 0 {
+        log::info!("orientation: tablet size unknown, leaving {} as it is", target.name);
+        return false;
+    }
+    if target.is_primary() {
+        log::info!("orientation: {} is the primary screen, never turning it", target.name);
+        return false;
+    }
+    const SLACK: f32 = 1.05; // within 5% the shape already matches
+    let want_portrait = tablet_h as f32 > tablet_w as f32 * SLACK;
+    let is_portrait = target.height() as f32 > target.width() as f32 * SLACK;
+    if want_portrait == is_portrait {
+        log::info!(
+            "orientation: tablet {}x{}, {} is {}x{} — already matches",
+            tablet_w,
+            tablet_h,
+            target.name,
+            target.width(),
+            target.height()
+        );
+        return false;
+    }
+    let name: Vec<u16> = target
+        .name
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let device = windows::core::PCWSTR(name.as_ptr());
+    let matches = |o: &Option<OutputInfo>| {
+        o.as_ref()
+            .is_some_and(|t| (t.height() > t.width()) == want_portrait)
+    };
+    // What the driver has right now: both the pixel size and the orientation
+    // number decide how the desktop is turned, and drivers disagree about
+    // which pair of them means "landscape". Read them, then try every
+    // sensible combination and keep the first one that really turns the
+    // desktop.
+    let mut cur = DEVMODEW {
+        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let mut cur_w = target.width();
+    let mut cur_h = target.height();
+    let mut cur_rot = 0u32;
+    unsafe {
+        if EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut cur).as_bool() {
+            cur_w = cur.dmPelsWidth;
+            cur_h = cur.dmPelsHeight;
+            cur_rot = cur.Anonymous1.Anonymous2.dmDisplayOrientation.0;
+        }
+    }
+    // Turning 90° swaps the pixel size; the other order is what the panel
+    // reports when it is already turned. Try the swapped size first, it is
+    // the one a rotation actually needs.
+    let mut sizes: Vec<(u32, u32)> = Vec::new();
+    if cur_w != cur_h {
+        sizes.push((cur_h, cur_w));
+        sizes.push((cur_w, cur_h));
+    } else {
+        sizes.push((cur_w, cur_h));
+    }
+    // Portrait is always a real rotation away from the panel's landscape
+    // mode. Landscape may be the plain default *or* a rotation back from an
+    // earlier portrait pass, so try both orders.
+    let rotations = if want_portrait {
+        [DMDO_90, DMDO_270, DMDO_DEFAULT]
+    } else {
+        [DMDO_DEFAULT, DMDO_90, DMDO_270]
+    };
+    let mut tried: Vec<String> = Vec::new();
+    for rot in rotations {
+        for &(w, h) in &sizes {
+            if rot.0 == cur_rot && w == cur_w && h == cur_h {
+                continue; // exactly what the driver already has
+            }
+            let mut dm = DEVMODEW::default();
+            dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            dm.dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT;
+            // Printer and display fields share one union in DEVMODEW.
+            dm.Anonymous1.Anonymous2.dmDisplayOrientation = rot;
+            dm.dmPelsWidth = w;
+            dm.dmPelsHeight = h;
+            unsafe {
+                let rc = ChangeDisplaySettingsExW(device, Some(&dm), None, CDS_UPDATEREGISTRY, None);
+                if rc != DISP_CHANGE_SUCCESSFUL {
+                    tried.push(format!("{w}x{h}@{}=refused {}", rot.0, rc.0));
+                    continue;
+                }
+            }
+            // Let Windows re-layout the desktop before checking.
+            std::thread::sleep(Duration::from_millis(500));
+            // Some virtual display drivers accept a mode and silently keep
+            // the old layout: check the desktop really moved.
+            if matches(&find_output(&target.name)) {
+                log::info!(
+                    "orientation: turned {} to {} ({}x{}, rotation {}) for the {}x{} tablet",
+                    target.name,
+                    if want_portrait { "portrait" } else { "landscape" },
+                    w,
+                    h,
+                    rot.0,
+                    tablet_w,
+                    tablet_h
+                );
+                return true;
+            }
+            tried.push(format!("{w}x{h}@{} ignored", rot.0));
+        }
+    }
+    log::warn!(
+        "orientation: could not turn {} to {} ({}); the tablet will letterbox",
+        target.name,
+        if want_portrait { "portrait" } else { "landscape" },
+        tried.join(", "),
+    );
+    false
+}
+
+fn pick_output(req: &CaptureRequest) -> Result<OutputInfo> {
+    let mut outputs = enumerate_outputs()?;
+    if outputs.is_empty() {
+        bail!("no monitors found");
+    }
+    if let Some(m) = &req.monitor {
+        let index: usize = m
+            .parse()
+            .context("--monitor must be an index from --list")?;
+        if index >= outputs.len() {
+            bail!("monitor {index} does not exist; see --list");
+        }
+        return Ok(outputs.swap_remove(index));
+    }
+    let index = match req.mode {
+        Mode::Extend => match outputs.iter().rposition(|o| !o.is_primary()) {
+            Some(i) => i,
+            None => {
+                log::warn!(
+                    "only one monitor, so mirroring it. To extend, click \"Set up extend\" \
+                     in Extendo (installs Parsec Virtual Display Driver)"
+                );
+                0
+            }
+        },
+        Mode::Mirror => outputs.iter().position(|o| o.is_primary()).unwrap_or(0),
+    };
+    Ok(outputs.swap_remove(index))
+}
+
+pub fn start(req: &CaptureRequest) -> Result<Capture> {
+    // Extend: give the tablet its own virtual monitor for this connection
+    // only. Parsec Virtual Display Driver if installed, else Virtual Display
+    // Driver.
+    let mut virtual_on = false;
+    let mut parsec_display: Option<parsec::Display> = None;
+    let mut chosen: Option<OutputInfo> = None;
+    let extend = req.mode == Mode::Extend && req.monitor.is_none();
+    if extend && parsec::installed() {
+        log::info!(
+            "adding a virtual display for the tablet ({}x{})",
+            req.width,
+            req.height
+        );
+        match parsec::add(req.width, req.height, |name| find_output(name).is_some()) {
+            Ok(display) => {
+                chosen = find_output(display.name());
+                parsec_display = Some(display);
+            }
+            Err(e) => log::warn!("{e:#}"),
+        }
+    }
+    if chosen.is_none() && extend && req.manage_virtual_display && vdd::installed() {
+        if vdd::output_name().is_none() {
+            log::info!(
+                "adding a virtual display for the tablet ({}x{})",
+                req.width,
+                req.height
+            );
+            if let Err(e) = vdd::turn_on(req.width, req.height, || vdd::output_name().is_some()) {
+                log::warn!("{e:#}");
+            }
+        }
+        if let Some(device) = vdd::output_name() {
+            vdd::set_resolution(&device, req.width, req.height);
+            chosen = find_output(&device);
+            virtual_on = true;
+        }
+    }
+    let mut target = match chosen {
+        Some(t) => t,
+        None => pick_output(req)?,
+    };
+    // Match the monitor's shape to the tablet's (portrait or landscape) so
+    // the picture always fills the screen. Extend only: mirroring the primary
+    // screen must stay as the user set it.
+    if req.mode == Mode::Extend {
+        orient_to_tablet(&target, req.width, req.height);
+        // The desktop rect moved with the orientation; look it up again.
+        if let Some(t) = find_output(&target.name) {
+            target = t;
+        }
+    }
+    let name = target.name.clone();
+    log::info!("capturing {name} ({}x{})", target.width(), target.height());
+
+    // The pointer as its own channel (v0.4.4). The viewer draws the arrow
+    // itself, so moving the mouse costs no capture, no encode and no
+    // bandwidth, and the arrow moves at the mouse's rate instead of the
+    // stream's.
+    let (cursor_tx, cursor_rx) = if req.cursor_channel {
+        let (tx, rx) = mpsc::channel();
+        (Some(tx), Some(rx))
+    } else {
+        (None, None)
+    };
+
+    let slot = Arc::new(FrameSlot::default());
+    let rect = Arc::new(Mutex::new(target.rect));
+    let running = Arc::new(AtomicBool::new(true));
+    let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
+    {
+        let slot = slot.clone();
+        let rect = rect.clone();
+        let running = running.clone();
+        let monitor = req.monitor.clone();
+        let mode = req.mode;
+        let device = name.clone();
+        let cursor_overlay = req.cursor_overlay;
+        thread::Builder::new().name("dxgi".into()).spawn(move || {
+            // COM objects are not Send: re-enumerate inside the capture thread.
+            let result = (|| -> Result<()> {
+                let req = CaptureRequest {
+                    mode,
+                    monitor,
+                    width: 0,
+                    height: 0,
+                    cursor_overlay: false,
+                    cursor_channel: false,
+                    manage_virtual_display: false,
+                    fps: 0,
+                    test_pattern: false,
+                };
+                // Same monitor as chosen above, looked up again by name.
+                let target = match find_output(&device) {
+                    Some(t) => t,
+                    None => pick_output(&req)?,
+                };
+                // DuplicateOutput only allows one duplication per output. It
+                // can be held for minutes by another mirroring app, so keep
+                // retrying while the session is alive instead of failing the
+                // whole connection after a few seconds: the moment the other
+                // app lets go of the screen, streaming starts on its own.
+                let mut attempts: u32 = 0;
+                let mut dup = loop {
+                    if !running.load(Ordering::Relaxed) {
+                        return Err(anyhow!(
+                            "screen capture cancelled while the display was still held by another app"
+                        ));
+                    }
+                    match Duplicator::new(&target, cursor_overlay, cursor_tx.clone()) {
+                        Ok(d) => break d,
+                        Err(e) => {
+                            attempts += 1;
+                            if attempts % 10 == 1 {
+                                log::warn!(
+                                    "screen capture is held by another app ({attempts} attempts so far); keep retrying every 1.5s until it is released: {e}"
+                                );
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(1500));
+                        }
+                    }
+                };
+                let _ = ready_tx.send(Ok(()));
+                dup.run(&slot, &rect, &running)
+            })();
+            if let Err(e) = result {
+                let msg = format!("{e:#}");
+                let _ = ready_tx.send(Err(anyhow!(msg.clone())));
+                slot.fail(msg);
+            }
+        })?;
+    }
+    ready_rx
+        .recv()
+        .map_err(|_| anyhow!("capture thread exited"))?
+        .with_context(|| format!("cannot capture {name}"))?;
+
+    let stop_flag = running.clone();
+    Ok(Capture {
+        frames: slot,
+        input: Arc::new(Mutex::new(Box::new(MouseInput {
+            rect,
+            pressed: false,
+            carry: (0.0, 0.0),
+            scroll_carry: (0.0, 0.0),
+            touch_ready: false,
+            touch_broken: false,
+            touch_fails: 0,
+            touch_map: Vec::new(),
+        }))),
+        // Set only when the viewer asked for the pointer as its own channel;
+        // otherwise the arrow is drawn into the frames (or not shown at all).
+        cursor: cursor_rx,
+        stop: Some(Box::new(move || {
+            stop_flag.store(false, Ordering::Relaxed);
+            if let Some(display) = parsec_display {
+                // Unplug it once capture has let go of it.
+                thread::spawn(move || {
+                    thread::sleep(Duration::from_millis(500));
+                    drop(display);
+                });
+            }
+            if virtual_on {
+                // Remove the virtual monitor once capture has let go of it.
+                thread::spawn(|| {
+                    thread::sleep(Duration::from_millis(500));
+                    match vdd::set_display_count(0) {
+                        Ok(()) => log::info!("virtual display removed"),
+                        Err(e) => log::warn!("couldn't remove the virtual display: {e:#}"),
+                    }
+                });
+            }
+        })),
+    })
+}
+
+struct Duplicator {
+    /// `\\.\DISPLAYn`, to find the monitor again after a layout change.
+    name: String,
+    device: ID3D11Device,
+    context: ID3D11DeviceContext,
+    output: IDXGIOutput1,
+    dup: IDXGIOutputDuplication,
+    staging: Option<(ID3D11Texture2D, u32, u32)>,
+    /// Pointer hotspot in desktop coordinates, plus whether it is shown.
+    cursor: (i32, i32, bool),
+    /// Whether the client wants the pointer arrow drawn into the frames.
+    /// A phone has no cursor of its own, so it asks for this; a pure viewing
+    /// desktop client has no usable pointer either and asks for the same, so
+    /// exactly one arrow (the real one) ends up on screen.
+    cursor_overlay: bool,
+    /// Top-left corner of this monitor in desktop coordinates, subtracted
+    /// from the pointer position before drawing it into the frame.
+    origin: (i32, i32),
+    /// This monitor's size in desktop coordinates: together with `origin` it
+    /// says whether the pointer is on *this* screen at all.
+    size: (i32, i32),
+    /// Display rotation (`DXGI_MODE_ROTATION`): the desktop content in the
+    /// captured frames is turned by this much, so anything drawn into the
+    /// frame (the pointer arrow) has to be turned the same way.
+    rotation: u32,
+    /// Set when the viewer draws the pointer itself: the position goes out as
+    /// a [`CursorUpdate`] instead of being drawn into the picture.
+    cursor_tx: Option<mpsc::Sender<CursorUpdate>>,
+    /// Last pointer state handed to `cursor_tx`, so an unchanged pointer
+    /// sends nothing. Coordinates are desktop ones plus "is it on this
+    /// monitor", because a move within the same spot on another screen is not
+    /// a change the viewer can see.
+    sent_cursor: Option<(i32, i32, bool, bool, usize)>,
+    /// When the last pointer-triggered frame was captured, for the rate limit.
+    last_pointer_frame: Instant,
+    /// When the last update went out on the cursor channel, for the heartbeat.
+    last_cursor_send: Instant,
+    /// When `GetCursorInfo` first stopped reporting a cursor. The pointer is
+    /// only treated as hidden once [`CURSOR_HIDE_GRACE`] has passed.
+    hidden_since: Option<Instant>,
+    /// The last `(on this monitor, flags)` pair written to the log, so the
+    /// capture loop reports a change once instead of every iteration.
+    last_pointer_log: Option<(bool, u32)>,
+    /// Whether the last sample thought Windows was moving or resizing a
+    /// window, i.e. the frame already carries a cursor of its own.
+    last_drag: bool,
+    /// The `HCURSOR` handle the shape in [`Self::shape`] was read from.
+    /// Windows keeps one handle per cursor shape, so a change here is exactly
+    /// "the pointer became a different arrow" (v0.3.33).
+    shape_key: Option<usize>,
+    /// Bitmap of the current shape, sent to the viewer once per change.
+    shape: Option<CursorImage>,
+    /// Shape key already handed to the viewer, so a heartbeat does not repeat
+    /// the pixels and a new session still gets them once.
+    sent_shape: Option<usize>,
+}
+
+/// The fastest a pointer-only change may force a full capture + encode when
+/// the arrow is baked into the frames. Every such frame costs an 8 MB readback
+/// and a whole encode for a 16x16 dot, while the encoder can only consume
+/// about one frame per its own interval - so letting the mouse's event rate
+/// drive capture is what starves real frames (v0.4.4).
+const POINTER_FRAME_MIN: Duration = Duration::from_millis(20);
+
+/// How long `GetCursorInfo` may report "no cursor" before the viewer is told
+/// the pointer is gone.
+///
+/// Windows blanks `CURSOR_SHOWING` for a moment in perfectly ordinary use: at
+/// the end of a drag (the system switches over to the drag image), while a
+/// menu is tracking the mouse, and when a window snaps to an edge. Believing
+/// the very first such sample turned the arrow off, and with the picture then
+/// parked nothing sampled the pointer again, so it never came back until the
+/// user happened to move the mouse (v0.3.25).
+const CURSOR_HIDE_GRACE: Duration = Duration::from_millis(200);
+
+/// How often an unchanged pointer state is repeated on the cursor channel.
+///
+/// The phone draws the arrow itself, so it can lose it without the host
+/// noticing: a decoder reconfigure, an activity redraw or a resize all drop
+/// the view. Repeating the state costs ten bytes a second and puts the arrow
+/// back on its own.
+const CURSOR_HEARTBEAT: Duration = Duration::from_millis(1000);
+
+impl Duplicator {
+    fn new(
+        target: &OutputInfo,
+        cursor_overlay: bool,
+        cursor_tx: Option<mpsc::Sender<CursorUpdate>>,
+    ) -> Result<Self> {
+        unsafe {
+            let mut device = None;
+            let mut context = None;
+            D3D11CreateDevice(
+                &target.adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                Some(&mut context),
+            )
+            .context("D3D11CreateDevice")?;
+            let device = device.ok_or_else(|| anyhow!("no D3D11 device"))?;
+            let context = context.ok_or_else(|| anyhow!("no D3D11 context"))?;
+            let dup = target
+                .output
+                .DuplicateOutput(&device)
+                .context("DuplicateOutput (another app may already be duplicating this screen)")?;
+            let dupl_desc = dup.GetDesc();
+            // EXTENDO_ROTATION overrides the detected turn while testing on a
+            // monitor whose driver reports the wrong one (1 = none, 2/3/4 = 90°/180°/270°).
+            let detected = dupl_desc.Rotation.0 as u32;
+            // Some virtual display drivers turn the desktop but keep telling
+            // DXGI "no rotation"; then the frames arrive on their side and the
+            // tablet shows a portrait picture inside a landscape screen.
+            // Windows' own orientation field still has the truth.
+            let mut rotation = detected;
+            if rotation == 1 {
+                let mode_landscape = dupl_desc.ModeDesc.Width > dupl_desc.ModeDesc.Height;
+                let desk_landscape = target.width() > target.height();
+                if mode_landscape != desk_landscape {
+                    if let Some(o) = windows_orientation(&target.name) {
+                        if o != 0 {
+                            rotation = o + 1;
+                            log::info!(
+                                "orientation: {} is turned {}° but DXGI reported none; turning the frames instead",
+                                target.name,
+                                o * 90
+                            );
+                        }
+                    }
+                }
+            }
+            let rotation = std::env::var("EXTENDO_ROTATION")
+                .ok()
+                .and_then(|v| v.trim().parse::<u32>().ok())
+                .filter(|r| (1..=4).contains(r))
+                .unwrap_or(rotation);
+            log::info!(
+                "capturing at rotation {} (reported {}, mode {}x{}, desktop {}x{})",
+                rotation,
+                detected,
+                dupl_desc.ModeDesc.Width,
+                dupl_desc.ModeDesc.Height,
+                target.width(),
+                target.height()
+            );
+            Ok(Self {
+                name: target.name.clone(),
+                device,
+                context,
+                output: target.output.clone(),
+                dup,
+                staging: None,
+                cursor: (0, 0, false),
+                cursor_overlay,
+                cursor_tx,
+                sent_cursor: None,
+                last_pointer_frame: Instant::now(),
+                last_cursor_send: Instant::now(),
+                hidden_since: None,
+                last_pointer_log: None,
+                last_drag: false,
+                shape_key: None,
+                shape: None,
+                sent_shape: None,
+                origin: (target.rect.left, target.rect.top),
+                size: (target.width() as i32, target.height() as i32),
+                rotation,
+            })
+        }
+    }
+
+    /// Captures until `running` clears. A mode change, UAC prompt, lock
+    /// screen or display layout change breaks duplication (or moves the
+    /// screen to another output); then it starts over on the same monitor
+    /// instead of ending the session. Only a monitor that stays gone ends it.
+    fn run(&mut self, slot: &FrameSlot, rect: &Mutex<RECT>, running: &AtomicBool) -> Result<()> {
+        let mut last_loss: Option<Instant> = None;
+        let mut backoff = Duration::from_millis(200);
+        loop {
+            let Err(e) = self.capture(slot, running) else {
+                return Ok(());
+            };
+            if !running.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            // The lock screen or a UAC prompt keeps taking access away until
+            // it closes: wait longer each time while losses come quickly.
+            if last_loss.is_some_and(|t| t.elapsed() < Duration::from_secs(3)) {
+                thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_secs(2));
+            } else {
+                backoff = Duration::from_millis(200);
+                log::info!("desktop duplication lost ({e:#}), recreating");
+            }
+            last_loss = Some(Instant::now());
+            self.reopen(running)?;
+            let desc = unsafe { self.output.GetDesc()? };
+            *rect.lock().unwrap() = desc.DesktopCoordinates;
+            self.origin = (desc.DesktopCoordinates.left, desc.DesktopCoordinates.top);
+            self.size = (
+                desc.DesktopCoordinates.right - desc.DesktopCoordinates.left,
+                desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top,
+            );
+        }
+    }
+
+    /// A fresh duplication of the same monitor, looked up again by name.
+    /// Waits while the monitor is there but can't be duplicated (lock screen,
+    /// UAC prompt); fails once it has been off the desktop for 5 s.
+    fn reopen(&mut self, running: &AtomicBool) -> Result<()> {
+        let mut gone_since: Option<Instant> = None;
+        loop {
+            thread::sleep(Duration::from_millis(200));
+            if !running.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let Some(target) = find_output(&self.name) else {
+                let since = *gone_since.get_or_insert_with(Instant::now);
+                if since.elapsed() >= Duration::from_secs(5) {
+                    bail!("{} is no longer on the desktop", self.name);
+                }
+                continue;
+            };
+            gone_since = None;
+            if let Ok(fresh) =
+                Duplicator::new(&target, self.cursor_overlay, self.cursor_tx.clone())
+            {
+                *self = fresh;
+                return Ok(());
+            }
+        }
+    }
+
+    /// Hands the pointer to a viewer that draws the arrow itself.
+    ///
+    /// Nothing is sent while the pointer stands still, so a parked mouse costs
+    /// nothing. The shape travels with the update, but only when it changes:
+    /// an arrow becoming a resize arrow is a handful of bytes once, while the
+    /// position keeps flowing at the mouse's own rate.
+    fn push_cursor(&mut self, here: bool, drag: bool, hcursor: HCURSOR) {
+        let Some(tx) = self.cursor_tx.clone() else {
+            return;
+        };
+        let (w, h) = self.size;
+        if w <= 0 || h <= 0 {
+            return;
+        }
+        // Windows keeps one handle per cursor shape, so the handle is the
+        // shape's identity. Reading the pixels only when it changes keeps the
+        // per-packet path free of GDI calls (v0.3.33).
+        //
+        // A standard cursor is recognised by that handle and travels as a
+        // one-byte id: the viewer draws the shape as vectors, which stays
+        // sharp at whatever size the phone picks. Pixels are only read for
+        // cursors that are not part of the system table, such as a themed set
+        // (v0.3.34).
+        let shape_key = hcursor.0 as usize;
+        let vector = cursor_shape_id(hcursor);
+        if vector.is_some() {
+            if self.shape_key != Some(shape_key) {
+                self.shape_key = Some(shape_key);
+                log::info!("pointer shape {vector:?} (drawn as vectors)");
+            }
+            self.shape = None;
+            // If the pointer later turns into a themed cursor, that one must
+            // be sent even though a bitmap was sent for an earlier shape.
+            self.sent_shape = None;
+        } else if self.shape_key != Some(shape_key) {
+            self.shape_key = Some(shape_key);
+            self.shape = cursor_shape(hcursor);
+            if let Some(s) = &self.shape {
+                log::info!("pointer shape {}x{} hotspot {},{}", s.width, s.height, s.hot_x, s.hot_y);
+            }
+        }
+        // "On this monitor" is part of the state: the desktop has one pointer,
+        // and a monitor the pointer is not on must not draw it at all.
+        //
+        // `drag` rides along as its own flag instead of forcing `visible`
+        // false: whether a second arrow is acceptable is the viewer's call,
+        // and pinning it here took the pointer off the packet-rate path
+        // during every drag (v0.3.32).
+        let state = (self.cursor.0, self.cursor.1, here, drag, shape_key);
+        // Repeat an unchanged state now and then: the viewer can lose the
+        // arrow on its own (see [`CURSOR_HEARTBEAT`]) and only the host can
+        // put it back.
+        if self.sent_cursor == Some(state) && self.last_cursor_send.elapsed() < CURSOR_HEARTBEAT {
+            return;
+        }
+        // One line, once per connection: enough to tell "the host thinks the
+        // pointer is elsewhere" apart from "the phone lost the arrow" without
+        // a rebuild (v0.3.26).
+        if self.sent_cursor.is_none() {
+            log::info!(
+                "pointer channel: cursor ({}, {}), monitor origin ({}, {}), size {}x{}, on this monitor {here}",
+                self.cursor.0,
+                self.cursor.1,
+                self.origin.0,
+                self.origin.1,
+                w,
+                h
+            );
+        }
+        // The pixels go out when the shape changes and on the first update of
+        // a session; afterwards the viewer keeps the one it has.
+        let image = if vector.is_some() {
+            None
+        } else if self.sent_shape != Some(shape_key) {
+            self.sent_shape = Some(shape_key);
+            self.shape.clone()
+        } else {
+            None
+        };
+        let update = CursorUpdate {
+            x: (self.cursor.0 - self.origin.0) as f32 / w as f32,
+            y: (self.cursor.1 - self.origin.1) as f32 / h as f32,
+            visible: here,
+            dragging: drag,
+            source_width: w as u32,
+            shape: vector,
+            image,
+        };
+        if tx.send(update).is_err() {
+            // The viewer is gone; stop paying for the channel.
+            self.cursor_tx = None;
+            return;
+        }
+        self.sent_cursor = Some(state);
+        self.last_cursor_send = Instant::now();
+    }
+
+    fn capture(&mut self, slot: &FrameSlot, running: &AtomicBool) -> Result<()> {
+        let mut checked = Instant::now();
+        let mut size_logged = false;
+        while running.load(Ordering::Relaxed) {
+            // Sample the pointer *before* waiting for a frame, not after it.
+            // With the picture parked, `AcquireNextFrame` only ever times
+            // out; sampling after it meant the pointer was never looked at
+            // again, so one wrong "hidden" became permanent. That is exactly
+            // what happened when a drag between monitors ended: Windows
+            // blanked `CURSOR_SHOWING` for a single moment, the phone was
+            // told the pointer was gone, and it stayed gone until the mouse
+            // moved (v0.3.25).
+            //
+            // Windows has one pointer for the whole desktop, so where it is
+            // has to be asked for in desktop coordinates. `PointerPosition`
+            // from the duplication info is documented as "the desktop image"
+            // of *this* output, but drivers disagree: on a secondary monitor
+            // it can arrive in global desktop coordinates, which is how the
+            // arrow ended up drawn outside the picture (invisible). Ask the
+            // system instead: `GetCursorInfo` is desktop coordinates and
+            // telling us whether Windows is showing the arrow at all.
+            let before = self.cursor;
+            let (found, flags, hcursor) = match desktop_pointer() {
+                Some(((x, y), flags, h)) => (Some((x, y)), flags, h),
+                None => (None, 0, HCURSOR::default()),
+            };
+            self.cursor = match found {
+                Some((x, y)) => {
+                    self.hidden_since = None;
+                    (x, y, true)
+                }
+                None => {
+                    // Keep the last known spot: the viewer only needs to know
+                    // that the pointer is gone, not where it would have been.
+                    // A momentary blank is ignored entirely.
+                    let since = *self.hidden_since.get_or_insert_with(Instant::now);
+                    (
+                        self.cursor.0,
+                        self.cursor.1,
+                        since.elapsed() >= CURSOR_HIDE_GRACE,
+                    )
+                }
+            };
+            let here = pointer_on(self.cursor, self.origin, self.size);
+            // Windows composites the real cursor into the desktop image while
+            // it moves or resizes a window. The frame therefore carries an
+            // arrow of its own, and ours must step aside for the duration -
+            // two arrows is what a fast drag looked like (v0.3.31).
+            let drag = dragging_window();
+            if drag != self.last_drag {
+                log::info!(
+                    "pointer overlay {} while a window is being dragged",
+                    if drag { "handed to the frame" } else { "back on the cursor channel" }
+                );
+                self.last_drag = drag;
+            }
+            // One line whenever the answer changes, with the raw flags that
+            // produced it. "The host thinks the pointer is on the other
+            // monitor" and "the host has no pointer at all" look identical
+            // from the tablet, and only this line tells them apart (v0.3.27).
+            if self.last_pointer_log != Some((here, flags)) {
+                log::info!(
+                    "pointer: ({}, {}) flags 0x{:x} -> on this monitor {here} (monitor {}x{} at {}, {})",
+                    self.cursor.0,
+                    self.cursor.1,
+                    flags,
+                    self.size.0,
+                    self.size.1,
+                    self.origin.0,
+                    self.origin.1
+                );
+                self.last_pointer_log = Some((here, flags));
+            }
+            let here_before = pointer_on(before, self.origin, self.size);
+            let pointer_moved = self.cursor != before;
+            let channel = self.cursor_tx.is_some();
+
+            // Pointer as its own channel: send the position, draw nothing.
+            if channel {
+                self.push_cursor(here, drag, hcursor);
+            }
+
+            let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
+            let mut resource: Option<IDXGIResource> = None;
+            let acquired = unsafe { self.dup.AcquireNextFrame(100, &mut info, &mut resource) };
+            match acquired {
+                Ok(()) => {}
+                Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
+                    // Switching Windows to "Duplicate" takes the monitor off
+                    // the desktop without any error; frames just stop.
+                    if checked.elapsed() >= Duration::from_secs(1) {
+                        checked = Instant::now();
+                        if find_output(&self.name).is_none() {
+                            bail!("{} is no longer on the desktop", self.name);
+                        }
+                    }
+                    continue;
+                }
+                Err(e) => return Err(e.into()),
+            }
+
+            // A pointer that only moved is not a new picture, so it must not
+            // cost a capture. Three cases:
+            //   * the viewer draws the arrow itself -> nothing to re-encode;
+            //   * the arrow is baked into the frames -> re-encode, but rate
+            //     limited: a mouse reports far faster than the encoder runs,
+            //     and a full-screen readback per report is exactly what
+            //     starves the frames that actually changed;
+            //   * the pointer is on another monitor -> only *leaving* this one
+            //     needs a frame, to wipe the arrow it left behind.
+            //
+            // `here_before` is what covers the wipe: it stays true for the
+            // frame where the pointer disappears or crosses to the other
+            // screen, and pulls one last picture through.
+            let pointer_only = info.LastPresentTime == 0 && pointer_moved;
+            let pointer_frame_due = pointer_only
+                && (here || here_before)
+                && self.cursor_overlay
+                && !channel
+                && self.last_pointer_frame.elapsed() >= POINTER_FRAME_MIN;
+            if pointer_frame_due {
+                self.last_pointer_frame = Instant::now();
+            }
+
+            let frame = if info.LastPresentTime != 0 || pointer_frame_due {
+                resource.as_ref().map(|r| self.copy_frame(r)).transpose()
+            } else {
+                Ok(None)
+            };
+            unsafe {
+                let _ = self.dup.ReleaseFrame();
+            }
+            if let Some(mut frame) = frame? {
+                if !size_logged {
+                    size_logged = true;
+                    log::info!(
+                        "duplication surface {}x{}, rotation {}",
+                        frame.width,
+                        frame.height,
+                        self.rotation
+                    );
+                }
+                // Duplication hands out the surface in the panel's native
+                // orientation; turn it by `Rotation` so everything after this
+                // (sizing, pointer placement) works in desktop space.
+                frame = rotate_frame(frame, self.rotation);
+                if !channel && self.cursor_overlay && here {
+                    // The desktop has exactly one pointer, so only the
+                    // monitor it is actually on may draw it. Without this
+                    // check a secondary screen kept a stale arrow in its
+                    // corner while the pointer was busy on another display.
+                    // `self.cursor` is desktop coordinates, the frame is this
+                    // monitor's picture: subtract the monitor origin, the
+                    // same way the rotation is already undone above so both
+                    // live in desktop space.
+                    let (ox, oy) = self.origin;
+                    draw_cursor(&mut frame, self.cursor.0 - ox, self.cursor.1 - oy);
+                }
+                slot.put(frame);
+            }
+        }
+        Ok(())
+    }
+
+    fn copy_frame(&mut self, resource: &IDXGIResource) -> Result<Frame> {
+        unsafe {
+            let texture: ID3D11Texture2D = resource.cast()?;
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            let needs_new =
+                !matches!(&self.staging, Some((_, w, h)) if *w == desc.Width && *h == desc.Height);
+            if needs_new {
+                let mut staging_desc = desc;
+                staging_desc.Usage = D3D11_USAGE_STAGING;
+                staging_desc.BindFlags = 0;
+                staging_desc.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+                staging_desc.MiscFlags = 0;
+                staging_desc.MipLevels = 1;
+                staging_desc.ArraySize = 1;
+                let mut staging = None;
+                self.device
+                    .CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
+                let staging = staging.ok_or_else(|| anyhow!("no staging texture"))?;
+                self.staging = Some((staging, desc.Width, desc.Height));
+            }
+            let (staging, w, h) = self.staging.as_ref().unwrap();
+            let (w, h) = (*w as usize, *h as usize);
+            self.context.CopyResource(staging, &texture);
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            self.context
+                .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
+            let pitch = mapped.RowPitch as usize;
+            let src = std::slice::from_raw_parts(mapped.pData as *const u8, pitch * h);
+            let mut bgra = Vec::with_capacity(w * h * 4);
+            for row in 0..h {
+                bgra.extend_from_slice(&src[row * pitch..row * pitch + w * 4]);
+            }
+            self.context.Unmap(staging, 0);
+            Ok(Frame {
+                width: w as u32,
+                height: h as u32,
+                bgra,
+            })
+        }
+    }
+}
+
+/// Where Windows says the pointer is, in desktop coordinates, or `None` when
+/// it is hidden (full-screen playback, lock screen, a game that grabs it).
+///
+/// One call answers both questions and, unlike the duplication frame info,
+/// the coordinate space is unambiguous, so the caller can place the arrow on
+/// whichever monitor it belongs to.
+/// Where the pointer is, together with the raw `CURSORINFO.flags` it came with.
+///
+/// The flags are returned so the capture loop can put them in a log line: when
+/// the arrow goes missing, "which bits did Windows actually set" is the first
+/// thing worth knowing, and guessing at it wastes a build.
+fn desktop_pointer() -> Option<((i32, i32), u32, HCURSOR)> {
+    unsafe {
+        let mut info = CURSORINFO {
+            cbSize: std::mem::size_of::<CURSORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetCursorInfo(&mut info).is_err() {
+            return None;
+        }
+        let flags = info.flags.0;
+        // Only a *cleared* pair means "there is really no pointer here".
+        //
+        // `CURSOR_SHOWING` (0x1) says Windows is drawing it.
+        // `CURSOR_SUPPRESSED` (0x2) says it is hidden because the last input
+        // was a touch or a pen - which is the ordinary state right after
+        // tapping the tablet. Windows may report that as 0x3 (both bits) or
+        // as 0x2 (suppression only, showing cleared), and the second form is
+        // why v0.3.26 was not enough: testing `SHOWING` alone still called it
+        // "no pointer" (v0.3.27).
+        //
+        // Suppression exists for the local screen. A remote viewer is being
+        // driven by a mouse and needs the arrow to aim with, so it must not
+        // inherit it. The states that genuinely should hide the arrow (lock
+        // screen, full-screen video, a UAC prompt) clear both bits.
+        if flags & (CURSOR_SHOWING.0 | CURSOR_SUPPRESSED.0) == 0 {
+            return None;
+        }
+        Some(((info.ptScreenPos.x, info.ptScreenPos.y), flags, info.hCursor))
+    }
+}
+
+/// Is Windows moving or resizing a window right now?
+///
+/// Duplication is documented as not containing the pointer, and it does not -
+/// except while a window is being dragged: DWM then composites the real
+/// cursor into the desktop it hands out. The frame carries an arrow, and a
+/// viewer that also draws one shows two. They only separate when the mouse
+/// outruns the video, which is why a *fast* drag was the first time it was
+/// visible.
+///
+/// `GUI_INMOVESIZE` is the system's own answer to "is a move/size loop
+/// running", set by the window manager itself, so no heuristics about button
+/// state are needed (v0.3.31).
+fn dragging_window() -> bool {
+    unsafe {
+        // Ask about the thread that owns the foreground window: passing 0 is
+        // documented as "the foreground thread" by some sources and "the
+        // calling thread" by others, and the calling thread is this capture
+        // worker, which never drags anything.
+        let hwnd = GetForegroundWindow();
+        if hwnd.is_invalid() {
+            return false;
+        }
+        let tid = GetWindowThreadProcessId(hwnd, None);
+        if tid == 0 {
+            return false;
+        }
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(tid, &mut info).is_err() {
+            return false;
+        }
+        (info.flags & GUI_INMOVESIZE).0 != 0
+    }
+}
+
+/// Standard cursor resources, by MAKEINTRESOURCE id.
+const STD_CURSORS: &[(u16, CursorShape)] = &[
+    (32512, CursorShape::Arrow),
+    (32513, CursorShape::IBeam),
+    (32514, CursorShape::Wait),
+    (32515, CursorShape::Cross),
+    (32516, CursorShape::UpArrow),
+    (32642, CursorShape::SizeNwse),
+    (32643, CursorShape::SizeNesw),
+    (32644, CursorShape::SizeWe),
+    (32645, CursorShape::SizeNs),
+    (32646, CursorShape::SizeAll),
+    (32648, CursorShape::No),
+    (32649, CursorShape::Hand),
+    (32650, CursorShape::AppStarting),
+    (32651, CursorShape::Help),
+    (32671, CursorShape::Pin),
+    (32672, CursorShape::Person),
+];
+
+static STD_HANDLES: std::sync::OnceLock<Vec<(usize, CursorShape)>> = std::sync::OnceLock::new();
+
+/// Which standard cursor a live handle is, if it is one.
+///
+/// Windows keeps one handle per shape for the whole session, and
+/// `LoadCursorW` hands back that same handle, so an id from the system's own
+/// table is exact - no bitmap comparison needed. Verified against
+/// `GetCursorInfo` on a real desktop: the arrow is `0x10003`, which is what
+/// `IDC_ARROW` resolves to (v0.3.34).
+///
+/// A themed or animated cursor has a handle of its own and returns `None`;
+/// those still travel as pixels.
+fn cursor_shape_id(hcursor: HCURSOR) -> Option<CursorShape> {
+    if hcursor.is_invalid() {
+        return None;
+    }
+    let table = STD_HANDLES.get_or_init(|| unsafe {
+        STD_CURSORS
+            .iter()
+            .filter_map(|(id, shape)| {
+                let h = LoadCursorW(None, PCWSTR(*id as usize as *const u16)).ok()?;
+                if h.is_invalid() {
+                    None
+                } else {
+                    Some((h.0 as usize, *shape))
+                }
+            })
+            .collect()
+    });
+    let want = hcursor.0 as usize;
+    table.iter().find(|(h, _)| *h == want).map(|(_, s)| *s)
+}
+
+/// 把 Windows 光标的 AND/XOR 掩码（和可选彩色位图）合成为 RGBA。
+///
+/// 纯函数、不碰 Windows API，方便单测钉住两条防黑块规则（v0.5.8）：
+///
+/// 1. **彩色光标**：只要有任何一个像素带 alpha，就完全信任 alpha，`a == 0`
+///    的像素保持透明。只有整个 alpha 通道全 0 的老式光标才退回用 AND 掩码
+///    判断透明。原实现逐像素判断 `a != 0`，于是 Blender 切刀工具那种
+///    "有 alpha、透明区 a=0、AND 掩码全 0" 的彩色光标，透明区被填成
+///    不透明的黑色 (RGB=0) —— 就是平板上看到的黑块。
+///
+/// 2. **单色光标的反色像素**（AND=1 XOR=1，I-beam 那种）：画成白色，不再
+///    描一圈黑边。原实现给每个反色像素的 3×3 邻域补不透明黑像素当描边，
+///    Blender 深色界面上光标反色像素密集，那圈黑边连起来就是黑块。
+///    光标自身的纯黑像素（AND=0 XOR=0）是形状的一部分，保留。
+///
+/// `color` 是 32bpp 的 BGRA 行；`mask` 是 1bpp，彩色光标只有 h 行，
+/// 单色光标有 2h 行（上半 AND、下半 XOR）。
+fn compose_cursor_rgba(w: i32, h: i32, mask: &[u8], color: Option<&[u8]>) -> Vec<u8> {
+    let stride = ((w + 31) / 32) * 4;
+    let mask_bit = |x: i32, y: i32| -> bool {
+        let idx = (y * stride + x / 8) as usize;
+        match mask.get(idx) {
+            Some(&byte) => (byte >> (7 - (x % 8))) & 1 == 1,
+            None => false,
+        }
+    };
+    // alpha 通道是否真的携带信息。全 0 = 老式掩码光标，透明只能靠 AND 掩码。
+    let alpha_live = color.map_or(false, |c| c.chunks_exact(4).any(|p| p[3] != 0));
+
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let and_set = mask_bit(x, y);
+            if let Some(c) = color {
+                // BGRA -> RGBA
+                let (b, g, r, a) = (c[i], c[i + 1], c[i + 2], c[i + 3]);
+                rgba[i] = r;
+                rgba[i + 1] = g;
+                rgba[i + 2] = b;
+                rgba[i + 3] = if alpha_live {
+                    a
+                } else if and_set {
+                    0
+                } else {
+                    255
+                };
+            } else {
+                let xor_set = mask_bit(x, h + y);
+                match (and_set, xor_set) {
+                    // AND=0 XOR=0 是光标自身的黑色描边，保留。
+                    (false, false) => rgba[i + 3] = 255,
+                    (false, true)
+                    | (true, true) => {
+                        // AND=0 XOR=1 是白；AND=1 XOR=1 是屏幕反色，这里
+                        // 近似成白但不描黑边（v0.5.8）。
+                        rgba[i] = 255;
+                        rgba[i + 1] = 255;
+                        rgba[i + 2] = 255;
+                        rgba[i + 3] = 255;
+                    }
+                    // AND=1 XOR=0 保留屏幕，透明。
+                    (true, false) => {}
+                }
+            }
+        }
+    }
+    rgba
+}
+
+/// Reads the bitmap behind a cursor handle.
+///
+/// Windows stores a cursor one of two ways and only says which by whether
+/// `ICONINFO.hbmColor` is null: a 32-bit colour bitmap with an alpha channel,
+/// or two 1-bit masks (AND on top, XOR below). Both are handled, and the
+/// result is cropped to its visible pixels - the standard arrow is 32x32 with
+/// wide transparent margins, and sending the margins would make the viewer
+/// scale the arrow to the wrong size (v0.3.33).
+fn cursor_shape(hcursor: HCURSOR) -> Option<CursorImage> {
+    if hcursor.is_invalid() {
+        return None;
+    }
+    unsafe {
+        let mut info = ICONINFO::default();
+        if GetIconInfo(hcursor.into(), &mut info).is_err() {
+            return None;
+        }
+        let result = shape_from_icon(&info);
+        // GetIconInfo *creates* these two bitmaps; every shape change would
+        // leak a GDI handle without this.
+        if !info.hbmColor.is_invalid() {
+            let _ = DeleteObject(info.hbmColor.into());
+        }
+        if !info.hbmMask.is_invalid() {
+            let _ = DeleteObject(info.hbmMask.into());
+        }
+        result
+    }
+}
+
+unsafe fn shape_from_icon(info: &ICONINFO) -> Option<CursorImage> {
+    let has_color = !info.hbmColor.is_invalid();
+    let mask = info.hbmMask;
+    if mask.is_invalid() {
+        return None;
+    }
+    let mut bm = BITMAP::default();
+    let got = GetObjectW(
+        mask.into(),
+        std::mem::size_of::<BITMAP>() as i32,
+        Some(&mut bm as *mut _ as *mut std::ffi::c_void),
+    );
+    if got == 0 {
+        return None;
+    }
+    let w = bm.bmWidth;
+    // A colour cursor's mask is one bitmap tall; a monochrome cursor's mask
+    // holds both halves, so it is twice as tall.
+    let h = if has_color { bm.bmHeight } else { bm.bmHeight / 2 };
+    if !(1..=256).contains(&w) || !(1..=256).contains(&h) {
+        return None;
+    }
+
+    // The mask is read at its native 1 bit per pixel. Asking GetDIBits to
+    // convert to 32 bpp goes through a palette whose entry order is not
+    // guaranteed, and a monochrome cursor then read back as all-white (the
+    // whole arrow vanished). Bits are unambiguous (v0.3.33).
+    let mask_h = if has_color { h } else { h * 2 };
+    let mask_pixels = read_bits(mask, w, mask_h, 1)?;
+    // A colour cursor's pixels are 32 bpp with the same layout as the frame.
+    let color_pixels = if has_color {
+        read_bits(info.hbmColor, w, h, 32)
+    } else {
+        None
+    };
+
+    let rgba = compose_cursor_rgba(w, h, &mask_pixels, color_pixels.as_deref());
+    let (rgba, cw, ch, hot_x, hot_y) = crop_to_visible(rgba, w, h, info.xHotspot, info.yHotspot)?;
+    Some(CursorImage {
+        width: cw as u32,
+        height: ch as u32,
+        hot_x: hot_x as u32,
+        hot_y: hot_y as u32,
+        rgba,
+    })
+}
+
+/// A `BITMAPINFO` with room for a full 256-entry palette.
+///
+/// The bindings declare one `RGBQUAD`, but `GetDIBits` writes two entries for
+/// a 1-bit bitmap - past the end of that array. The call then fails and no
+/// cursor shape is ever produced, which is exactly what the first build did
+/// (v0.3.33).
+#[repr(C)]
+struct BitmapInfo256 {
+    header: BITMAPINFOHEADER,
+    colors: [u32; 256],
+}
+
+/// Copies a bitmap out as top-down rows at [bpp] bits per pixel.
+unsafe fn read_bits(hbm: HBITMAP, w: i32, h: i32, bpp: u16) -> Option<Vec<u8>> {
+    if hbm.is_invalid() || w <= 0 || h <= 0 {
+        return None;
+    }
+    let hdc = CreateCompatibleDC(None);
+    if hdc.is_invalid() {
+        return None;
+    }
+    let mut bmi = BitmapInfo256 {
+        header: BITMAPINFOHEADER::default(),
+        colors: [0; 256],
+    };
+    bmi.header.biSize = std::mem::size_of::<BITMAPINFOHEADER>() as u32;
+    bmi.header.biWidth = w;
+    // Negative height asks for a top-down bitmap, which is the row order the
+    // rest of this file uses.
+    bmi.header.biHeight = -h;
+    bmi.header.biPlanes = 1;
+    bmi.header.biBitCount = bpp;
+    bmi.header.biCompression = BI_RGB.0;
+    let stride = if bpp == 1 {
+        ((w + 31) / 32) * 4
+    } else {
+        w * 4
+    };
+    let mut buf = vec![0u8; (stride * h) as usize];
+    let lines = GetDIBits(
+        hdc,
+        hbm,
+        0,
+        h as u32,
+        Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+        &mut bmi as *mut BitmapInfo256 as *mut BITMAPINFO,
+        DIB_RGB_COLORS,
+    );
+    let _ = DeleteDC(hdc);
+    if lines == 0 {
+        None
+    } else {
+        Some(buf)
+    }
+}
+
+/// Trims fully transparent borders and moves the hotspot with them.
+fn crop_to_visible(
+    rgba: Vec<u8>,
+    w: i32,
+    h: i32,
+    hot_x: u32,
+    hot_y: u32,
+) -> Option<(Vec<u8>, i32, i32, i32, i32)> {
+    let (mut l, mut t, mut r, mut b) = (w, h, -1, -1);
+    for y in 0..h {
+        for x in 0..w {
+            if rgba[((y * w + x) * 4 + 3) as usize] != 0 {
+                l = l.min(x);
+                t = t.min(y);
+                r = r.max(x);
+                b = b.max(y);
+            }
+        }
+    }
+    if r < l || b < t {
+        return None;
+    }
+    let cw = r - l + 1;
+    let ch = b - t + 1;
+    if cw == w && ch == h {
+        return Some((rgba, w, h, hot_x as i32, hot_y as i32));
+    }
+    let mut out = vec![0u8; (cw * ch * 4) as usize];
+    for y in 0..ch {
+        let src = ((t + y) * w + l) * 4;
+        let dst = (y * cw * 4) as usize;
+        let n = (cw * 4) as usize;
+        out[dst..dst + n].copy_from_slice(&rgba[src as usize..src as usize + n]);
+    }
+    let hx = (hot_x as i32 - l).clamp(0, cw - 1);
+    let hy = (hot_y as i32 - t).clamp(0, ch - 1);
+    Some((out, cw, ch, hx, hy))
+}
+
+/// Is the pointer on the monitor occupying `origin..origin+size`?
+///
+/// A hidden pointer counts as "not here": Windows hides it for full-screen
+/// playback and the lock screen, and nothing should be drawn then.
+fn pointer_on(cursor: (i32, i32, bool), origin: (i32, i32), size: (i32, i32)) -> bool {
+    let (x, y, visible) = cursor;
+    visible
+        && size.0 > 0
+        && size.1 > 0
+        && x >= origin.0
+        && y >= origin.1
+        && x < origin.0 + size.0
+        && y < origin.1 + size.1
+}
+
+/// Desktop duplication excludes the mouse pointer, so draw a simple arrow.
+/// Frames reach this point already turned into the desktop orientation, so the
+/// arrow simply points up in the picture the tablet shows.
+fn draw_cursor(frame: &mut Frame, x: i32, y: i32) {
+    const SHAPE: [&str; 16] = [
+        "X...........",
+        "XX..........",
+        "XOX.........",
+        "XOOX........",
+        "XOOOX.......",
+        "XOOOOX......",
+        "XOOOOOX.....",
+        "XOOOOOOX....",
+        "XOOOOOOOX...",
+        "XOOOOOOOOX..",
+        "XOOOOOXXXXX.",
+        "XOOXOOX.....",
+        "XOX.XOOX....",
+        "XX..XOOX....",
+        "X....XOOX...",
+        ".....XXX....",
+    ];
+    let (fw, fh) = (frame.width as i32, frame.height as i32);
+    for (dy, line) in SHAPE.iter().enumerate() {
+        for (dx, c) in line.bytes().enumerate() {
+            let (px, py) = (x + dx as i32, y + dy as i32);
+            if px < 0 || py < 0 || px >= fw || py >= fh {
+                continue;
+            }
+            let color = match c {
+                b'X' => [0, 0, 0, 255],
+                b'O' => [255, 255, 255, 255],
+                _ => continue,
+            };
+            let i = ((py * fw + px) * 4) as usize;
+            frame.bgra[i..i + 4].copy_from_slice(&color);
+        }
+    }
+}
+
+/// Turns a captured surface into the desktop orientation Windows shows.
+///
+/// Desktop Duplication hands out the surface in the panel's native
+/// orientation and expects the caller to turn it by its `DXGI_MODE_ROTATION`
+/// value; without this a portrait monitor is streamed lying on its side.
+/// `rotation`: 1 = none, 2 = 90°, 3 = 180°, 4 = 270° (clockwise).
+fn rotate_frame(frame: Frame, rotation: u32) -> Frame {
+    if rotation < 2 || rotation > 4 {
+        return frame;
+    }
+    let (sw, sh) = (frame.width as usize, frame.height as usize);
+    let (dw, dh) = match rotation {
+        2 | 4 => (sh, sw),
+        _ => (sw, sh),
+    };
+    let mut out = vec![0u8; dw * dh * 4];
+    let src = &frame.bgra;
+    out.par_chunks_mut(dw * 4).enumerate().for_each(|(y, row)| {
+        for x in 0..dw {
+            let (sx, sy) = match rotation {
+                2 => (y, sh - 1 - x),
+                3 => (sw - 1 - x, sh - 1 - y),
+                _ => (sw - 1 - y, x),
+            };
+            let si = (sy * sw + sx) * 4;
+            row[x * 4..x * 4 + 4].copy_from_slice(&src[si..si + 4]);
+        }
+    });
+    Frame {
+        width: dw as u32,
+        height: dh as u32,
+        bgra: out,
+    }
+}
+
+/// Maps touches on the phone to real Windows touch input (so pages scroll
+/// with inertia and two fingers pinch, like a tablet). If injection isn't
+/// available (some sessions refuse it), falls back to mouse emulation: the
+/// first finger becomes a left-button drag.
+struct MouseInput {
+    rect: Arc<Mutex<RECT>>,
+    pressed: bool,
+    /// Sub-pixel remainder of relative motion and scrolling.
+    carry: (f32, f32),
+    scroll_carry: (f32, f32),
+    /// True after InitializeTouchInjection succeeded.
+    touch_ready: bool,
+    /// Set when injection failed; all touch then maps to mouse again.
+    touch_broken: bool,
+    /// Monotonic frame id for pointer info.
+    /// Consecutive injection failures before we give up on touch.
+    touch_fails: u32,
+    /// App contact id → injection slot (0..TOUCH_SLOTS). Android's pointer
+    /// ids are arbitrary ints; InjectTouchInput only accepts ids below the
+    /// registered max count, so we hand out free slots ourselves.
+    touch_map: Vec<(u8, u32)>,
+}
+
+/// Max simultaneous touch contacts registered with InitializeTouchInjection.
+const TOUCH_SLOTS: u32 = 10;
+
+impl MouseInput {
+    fn send_mouse(&self, dx: i32, dy: i32, data: i32, flags: MOUSE_EVENT_FLAGS) {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: data as u32,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        };
+        unsafe {
+            SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+
+    /// Absolute move to (x, y) in 0..1 of the streamed monitor.
+    fn move_to(&self, x: f32, y: f32, extra: MOUSE_EVENT_FLAGS) {
+        let r = *self.rect.lock().unwrap();
+        let px = r.left as f32 + x * (r.right - r.left - 1) as f32;
+        let py = r.top as f32 + y * (r.bottom - r.top - 1) as f32;
+        let (vx, vy, vw, vh) = unsafe {
+            (
+                GetSystemMetrics(SM_XVIRTUALSCREEN) as f32,
+                GetSystemMetrics(SM_YVIRTUALSCREEN) as f32,
+                GetSystemMetrics(SM_CXVIRTUALSCREEN).max(2) as f32,
+                GetSystemMetrics(SM_CYVIRTUALSCREEN).max(2) as f32,
+            )
+        };
+        self.send_mouse(
+            ((px - vx) * 65535.0 / (vw - 1.0)) as i32,
+            ((py - vy) * 65535.0 / (vh - 1.0)) as i32,
+            0,
+            MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | extra,
+        );
+    }
+
+    /// Normalized (x, y) in 0..1 of the streamed monitor -> desktop pixels.
+    fn screen_px(&self, x: f32, y: f32) -> (i32, i32) {
+        let r = *self.rect.lock().unwrap();
+        let px = r.left as f32 + x * (r.right - r.left - 1) as f32;
+        let py = r.top as f32 + y * (r.bottom - r.top - 1) as f32;
+        (px.round() as i32, py.round() as i32)
+    }
+
+    /// Old behaviour: first finger = left-button drag (works everywhere but
+    /// does not scroll pages like a tablet).
+    fn touch_as_mouse(&mut self, t: Touch) {
+        if t.id != 0 {
+            return;
+        }
+        let button = match t.action {
+            TouchAction::Down if !self.pressed => {
+                self.pressed = true;
+                MOUSEEVENTF_LEFTDOWN
+            }
+            TouchAction::Up | TouchAction::Cancel if self.pressed => {
+                self.pressed = false;
+                MOUSEEVENTF_LEFTUP
+            }
+            _ => Default::default(),
+        };
+        self.move_to(t.x, t.y, button);
+    }
+
+    /// Injects the finger as a native Windows touch contact: pages scroll
+    /// with inertia, lists pan, two fingers pinch. Falls back to mouse
+    /// emulation when the session refuses touch injection.
+    fn touch_input(&mut self, t: Touch) {
+        if self.touch_broken {
+            self.touch_as_mouse(t);
+            return;
+        }
+        if !self.touch_ready {
+            match unsafe { InitializeTouchInjection(TOUCH_SLOTS, TOUCH_FEEDBACK_NONE) } {
+                Ok(()) => self.touch_ready = true,
+                Err(e) => {
+                    log::warn!("touch injection unavailable ({e}); using mouse emulation");
+                    self.touch_broken = true;
+                    self.touch_as_mouse(t);
+                    return;
+                }
+            }
+        }
+        let (px, py) = self.screen_px(t.x, t.y);
+        match t.action {
+            TouchAction::Down => {
+                if self.touch_map.iter().any(|(id, _)| *id == t.id) {
+                    return; // already down; ignore duplicate
+                }
+                let Some(slot) = self.free_slot() else {
+                    return; // more fingers than slots: drop the extra
+                };
+                self.touch_map.push((t.id, slot));
+                self.inject_touch(slot, px, py, POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, t.id == 0);
+            }
+            TouchAction::Move => {
+                let Some(slot) = self.slot_of(t.id) else {
+                    // Missed the down (e.g. reconnect): synthesize one.
+                    let Some(slot) = self.free_slot() else { return };
+                    self.touch_map.push((t.id, slot));
+                    self.inject_touch(slot, px, py, POINTER_FLAG_DOWN | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, t.id == 0);
+                    return;
+                };
+                self.inject_touch(slot, px, py, POINTER_FLAG_UPDATE | POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT, t.id == 0);
+            }
+            TouchAction::Up | TouchAction::Cancel => {
+                let Some(slot) = self.slot_of(t.id) else {
+                    return;
+                };
+                self.touch_map.retain(|(id, _)| *id != t.id);
+                self.inject_touch(slot, px, py, POINTER_FLAG_UP, t.id == 0);
+            }
+        }
+    }
+
+    fn free_slot(&self) -> Option<u32> {
+        (0..TOUCH_SLOTS).find(|s| !self.touch_map.iter().any(|(_, slot)| slot == s))
+    }
+
+    fn slot_of(&self, id: u8) -> Option<u32> {
+        self.touch_map.iter().find(|(a, _)| *a == id).map(|(_, slot)| *slot)
+    }
+
+    fn inject_touch(&mut self, id: u32, px: i32, py: i32, flags: POINTER_FLAGS, primary: bool) {
+        let mut flags = flags;
+        if primary {
+            flags |= POINTER_FLAG_PRIMARY;
+        }
+        // InjectTouchInput rejects contacts whose `time` is 0; give each
+        // event a real millisecond timestamp so the OS can order them.
+        let now = unsafe { GetTickCount() };
+        let info = POINTER_TOUCH_INFO {
+            pointerInfo: POINTER_INFO {
+                pointerType: PT_TOUCH,
+                pointerId: id,
+                frameId: now, // contacts in the same frame share one id
+                pointerFlags: flags,
+                ptPixelLocation: POINT { x: px, y: py },
+                dwTime: now,
+                ..Default::default()
+            },
+            // touchMask 0: no contact area/pressure needed for this purpose.
+            touchFlags: 0,
+            touchMask: 0,
+            ..Default::default()
+        };
+        if let Err(e) = unsafe { InjectTouchInput(&[info]) } {
+            // A stray error (order violation) is recoverable; repeated ones
+            // mean the session refuses injection entirely.
+            log::debug!("InjectTouchInput failed: {e}");
+            self.touch_fails += 1;
+            if self.touch_fails >= 32 {
+                self.touch_broken = true;
+                self.touch_map.clear();
+                log::warn!("touch injection keeps failing; falling back to mouse emulation");
+            }
+        } else {
+            self.touch_fails = 0;
+        }
+    }
+}
+
+impl InputSink for MouseInput {
+    fn touch(&mut self, t: Touch) {
+        self.touch_input(t);
+    }
+
+    fn mouse(&mut self, event: MouseEvent) {
+        match event {
+            MouseEvent::MoveTo { x, y } => self.move_to(x, y, Default::default()),
+            MouseEvent::MoveBy { dx, dy } => {
+                let (fx, fy) = (dx + self.carry.0, dy + self.carry.1);
+                let (ix, iy) = (fx.trunc(), fy.trunc());
+                self.carry = (fx - ix, fy - iy);
+                if ix != 0.0 || iy != 0.0 {
+                    self.send_mouse(ix as i32, iy as i32, 0, MOUSEEVENTF_MOVE);
+                }
+            }
+            MouseEvent::Button { button, pressed } => {
+                let flags = match (button, pressed) {
+                    (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
+                    (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
+                    (MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+                    (MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
+                    (MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+                    (MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+                };
+                self.send_mouse(0, 0, 0, flags);
+            }
+            MouseEvent::Scroll { dx, dy, .. } => {
+                // One wheel notch (120) per ~40 px of finger travel.
+                const PX_PER_NOTCH: f32 = 40.0;
+                let sx = dx * 120.0 / PX_PER_NOTCH + self.scroll_carry.0;
+                let sy = dy * 120.0 / PX_PER_NOTCH + self.scroll_carry.1;
+                let (ix, iy) = (sx.trunc(), sy.trunc());
+                self.scroll_carry = (sx - ix, sy - iy);
+                if iy != 0.0 {
+                    // Windows wheel is positive away from the user.
+                    self.send_mouse(0, 0, -(iy as i32), MOUSEEVENTF_WHEEL);
+                }
+                if ix != 0.0 {
+                    self.send_mouse(0, 0, ix as i32, MOUSEEVENTF_HWHEEL);
+                }
+            }
+        }
+    }
+
+    fn key(&mut self, keysym: u32, pressed: bool) {
+        let up = if pressed {
+            Default::default()
+        } else {
+            KEYEVENTF_KEYUP
+        };
+        let input = match keysym_to_vk(keysym) {
+            Some(vk) => KEYBDINPUT {
+                wVk: VIRTUAL_KEY(vk),
+                wScan: 0,
+                dwFlags: up,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+            None => {
+                let cp = if keysym >= 0x0100_0000 {
+                    keysym - 0x0100_0000
+                } else {
+                    keysym
+                };
+                let Some(ch) = char::from_u32(cp) else { return };
+                let mut utf16 = [0u16; 2];
+                let unit = ch.encode_utf16(&mut utf16)[0];
+                KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: KEYEVENTF_UNICODE | up,
+                    time: 0,
+                    dwExtraInfo: 0,
+                }
+            }
+        };
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 { ki: input },
+        };
+        unsafe {
+            SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+/// Virtual-key code for X11 keysyms that aren't plain text.
+fn keysym_to_vk(keysym: u32) -> Option<u16> {
+    Some(match keysym {
+        0xff08 => 0x08,                                     // BackSpace
+        0xff09 => 0x09,                                     // Tab
+        0xff0d => 0x0d,                                     // Return
+        0xff1b => 0x1b,                                     // Escape
+        0xffff => 0x2e,                                     // Delete
+        0xff50 => 0x24,                                     // Home
+        0xff51 => 0x25,                                     // Left
+        0xff52 => 0x26,                                     // Up
+        0xff53 => 0x27,                                     // Right
+        0xff54 => 0x28,                                     // Down
+        0xff55 => 0x21,                                     // Page Up
+        0xff56 => 0x22,                                     // Page Down
+        0xff57 => 0x23,                                     // End
+        0xff63 => 0x2d,                                     // Insert
+        0xffe1 | 0xffe2 => 0x10,                            // Shift
+        0xffe3 | 0xffe4 => 0x11,                            // Control
+        0xffe9 | 0xffea => 0x12,                            // Alt
+        0xffeb | 0xffec => 0x5b,                            // Super -> Windows key
+        0xffbe..=0xffc9 => 0x70 + (keysym - 0xffbe) as u16, // F1-F12
+        // Letters and digits as virtual keys, so Ctrl+C etc. work.
+        0x61..=0x7a => (keysym - 0x20) as u16,
+        0x41..=0x5a | 0x30..=0x39 => keysym as u16,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::compose_cursor_rgba;
+
+    fn set_bit(mask: &mut [u8], stride: i32, x: i32, y: i32, on: bool) {
+        let idx = (y * stride + x / 8) as usize;
+        let bit = 7 - (x % 8);
+        if on {
+            mask[idx] |= 1 << bit;
+        } else {
+            mask[idx] &= !(1 << bit);
+        }
+    }
+
+    /// Blender 切刀光标那种"有 alpha、透明区 a=0、AND 掩码全 0"的彩色光标：
+    /// 透明像素必须保持透明，不能被涂成不透明黑（v0.5.8 黑块的根因）。
+    #[test]
+    fn colour_cursor_alpha_zero_stays_transparent() {
+        let (w, h) = (2, 2);
+        let mask = vec![0u8; 8]; // 2 rows * stride 4, all AND=0
+        // BGRA: pixel 0 opaque red (a=255), the other three fully transparent.
+        let color = vec![
+            200, 100, 50, 255, // (0,0) R=50 G=100 B=200 A=255
+            0, 0, 0, 0, // (1,0) transparent
+            0, 0, 0, 0, // (0,1) transparent
+            0, 0, 0, 0, // (1,1) transparent
+        ];
+        let rgba = compose_cursor_rgba(w, h, &mask, Some(&color));
+        assert_eq!(&rgba[0..4], &[50, 100, 200, 255]);
+        assert_eq!(&rgba[4..8], &[0, 0, 0, 0], "pixel (1,0) became a black block");
+        assert_eq!(&rgba[8..12], &[0, 0, 0, 0]);
+        assert_eq!(&rgba[12..16], &[0, 0, 0, 0]);
+    }
+
+    /// 老式彩色光标的 alpha 通道全 0，透明只能靠 AND 掩码判断——回退路径要保住。
+    #[test]
+    fn legacy_colour_cursor_falls_back_to_and_mask() {
+        let (w, h) = (2, 1);
+        let stride = ((w + 31) / 32) * 4;
+        let mut mask = vec![0u8; stride as usize];
+        set_bit(&mut mask, stride, 0, 0, true); // pixel 0: AND=1 -> transparent
+        let color = vec![
+            10, 20, 30, 0, // (0,0) alpha=0, masked out
+            40, 50, 60, 0, // (1,0) alpha=0, drawn
+        ];
+        let rgba = compose_cursor_rgba(w, h, &mask, Some(&color));
+        assert_eq!(rgba[3], 0, "AND=1 pixel must be transparent");
+        assert_eq!(rgba[7], 255, "AND=0 pixel must be opaque");
+        assert_eq!(&rgba[4..7], &[60, 50, 40]); // BGRA -> RGBA
+    }
+
+    /// 单色光标的反色像素（AND=1 XOR=1）画成白色，但四邻不能被补成黑边——
+    /// 旧实现给每个反色像素的 3×3 邻域补不透明黑，Blender 深色界面上连成黑块。
+    #[test]
+    fn monochrome_invert_pixel_has_no_black_outline() {
+        let (w, h) = (3, 3);
+        let stride = ((w + 31) / 32) * 4;
+        let mut mask = vec![0u8; (stride * h * 2) as usize];
+        // All AND bits = 1 (transparent), all XOR bits = 0.
+        for y in 0..h {
+            for x in 0..w {
+                set_bit(&mut mask, stride, x, y, true);
+            }
+        }
+        // Center becomes invert: AND=1 (already), XOR=1 in the lower half.
+        set_bit(&mut mask, stride, 1, h + 1, true);
+
+        let rgba = compose_cursor_rgba(w, h, &mask, None);
+        let px = |x: i32, y: i32| {
+            let i = ((y * w + x) * 4) as usize;
+            [rgba[i], rgba[i + 1], rgba[i + 2], rgba[i + 3]]
+        };
+        assert_eq!(px(1, 1), [255, 255, 255, 255], "invert pixel should be white");
+        assert_eq!(px(0, 1), [0, 0, 0, 0], "left neighbour got a black outline");
+        assert_eq!(px(2, 1), [0, 0, 0, 0], "right neighbour got a black outline");
+        assert_eq!(px(1, 0), [0, 0, 0, 0], "top neighbour got a black outline");
+        assert_eq!(px(1, 2), [0, 0, 0, 0], "bottom neighbour got a black outline");
+    }
+}

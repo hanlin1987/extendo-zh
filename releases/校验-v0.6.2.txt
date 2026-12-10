@@ -1,0 +1,17 @@
+校验（v0.6.2，2026-12-03）
+============================
+
+Extendo-v0.5.9-PC主机.exe（未改动，沿用）
+  见 校验-v0.5.9.txt
+
+Extendo-v0.6.1-PC观看端.exe（未改动，沿用）
+  见 校验-v0.6.1.txt
+
+Extendo-v0.6.2-安卓.apk
+  MD5   C48ECECB58531EC2D0443D910438A34C
+  大小  1,276,839 字节
+  版本  versionCode 6002 / versionName 0.6.2
+  改动  TXT 查询四级兜底（系统 DNS → 公共 DNS → TCP 53 → 域名系统解析）；
+        TXT 失败原因写进错误提示；自动清除 0.6.0 留下的 "txt" 坏记录
+
+测试：安卓 JVM 单测 38/38（新增 isGarbageTxtName 清理 1 条）。

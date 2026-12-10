@@ -1,0 +1,29 @@
+Extendo v0.7.0 PC 主机端 校验信息
+================================
+
+主机程序：Extendo-v0.7.0-PC主机.exe
+大小：10700800 字节
+MD5：e7f39495f73fd64ff93d83679ba8c739
+
+版本：0.7.0（Cargo.toml；窗口标题栏显示 "Extendo 0.7.0"）
+编译：cargo build --release，成功（仅历史遗留 warning，无错误）
+产物验证：
+- serde 字段 autostart / autostart_close / autostart_close_min / path / silent 已编入
+- autostart 日志串（已启动/已在运行跳过/已关闭/默认程序打开）已编入
+- 中文界面文案「观看端连上时自动启动」「观看端全部断开后自动关闭上述程序」
+  「已在运行的 exe 不会重复启动」均已编入（grep -a 命中）
+
+本次改动（仅主机端）：
+- 新增 autostart 模块（host/src/autostart.rs）：监督线程 + mpsc 触发。
+- server.rs：第一个观看端连上（viewers 由空变非空）→ Connected；
+  end_session 且 sessions 已空 → Disconnected（接管场景不会误报）。
+- state.rs：Settings 新增 autostart 列表 / autostart_close / autostart_close_min
+  （默认 1 分钟），serde(default) 老配置自动兼容。
+- gui.rs：「选项」卡片新增区块——添加/移除条目、每项「静默」勾选、
+  断开自动关闭开关与分钟数（0=立即，实际最少 3 秒防切换误判）。
+- 防重复：exe 启动前 tasklist 查同名进程；每条目 60 秒冷却；
+  断开关闭倒计时期间有观看端连上即取消。
+- 静默：CREATE_NO_WINDOW（0x08000000），exe 与 bat/cmd 均不弹黑框；
+  断开关闭用 taskkill /T /F 连子进程一起收。
+
+观看端（PC）0.6.5、安卓端 0.6.10 不用换。
