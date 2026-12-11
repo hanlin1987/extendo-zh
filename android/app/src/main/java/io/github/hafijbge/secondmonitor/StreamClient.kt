@@ -1,6 +1,7 @@
 package io.github.hafijbge.secondmonitor
 
 import android.graphics.Bitmap
+import android.media.MediaFormat
 import android.os.Build
 import android.os.SystemClock
 import android.view.Surface
@@ -183,6 +184,11 @@ class StreamClient(
     /// Codec in use; a decoder that wedges even in plain config gets replaced
     /// by the next one on the device (hardware first, software last).
     @Volatile private var decoderName = request.decoderName
+    /**
+     * MIME of the stream the host actually picked (AVC / HEVC / AV1). Set from
+     * the server hello codec byte; the decoder is rebuilt to match it.
+     */
+    @Volatile private var streamMime = MediaFormat.MIMETYPE_VIDEO_AVC
     /// Variant already reported as working; [listener.onDecoderVariant] saves
     /// it so the next connection starts there.
     @Volatile private var variantReported = -1
@@ -937,6 +943,17 @@ class StreamClient(
         // literal - so whichever family this session did not use can only come
         // from the PC itself.
         flags = flags or Protocol.FLAG_WANT_ADDRS
+        // Codec negotiation: only advertise HEVC / AV1 when this device has a
+        // decoder for it. The host still decides - it falls back to H.264 if
+        // its GPU can't encode what we asked for.
+        if (DecoderLimits.supports(MediaFormat.MIMETYPE_VIDEO_HEVC)) {
+            flags = flags or Protocol.FLAG_HEVC
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q &&
+            DecoderLimits.supports(MediaFormat.MIMETYPE_VIDEO_AV1)
+        ) {
+            flags = flags or Protocol.FLAG_AV1
+        }
         out.write(Protocol.MAGIC)
         out.writeByte(Protocol.VERSION)
         out.writeShort(request.width)
@@ -993,7 +1010,22 @@ class StreamClient(
         val videoW = input.readUnsignedShort()
         val videoH = input.readUnsignedShort()
         val codec = input.readUnsignedByte()
-        if (codec != Protocol.CODEC_H264) throw IOException("unsupported codec $codec")
+        // Which MIME / decoder to use for this stream. H.264 is always valid;
+        // HEVC/AV1 only appear when the host's GPU could encode them *and* we
+        // advertised the matching flag above (so we must have a decoder).
+        streamMime = when (codec) {
+            Protocol.CODEC_H265 -> MediaFormat.MIMETYPE_VIDEO_HEVC
+            Protocol.CODEC_AV1 -> MediaFormat.MIMETYPE_VIDEO_AV1
+            Protocol.CODEC_H264 -> MediaFormat.MIMETYPE_VIDEO_AVC
+            else -> throw IOException("unsupported codec $codec")
+        }
+        // Pick a decoder that plays this MIME. The classic AVC path keeps using
+        // the name chosen up-front; HEVC/AV1 re-pick here because the host only
+        // offers those when we can decode them, so a first candidate must exist.
+        if (streamMime != MediaFormat.MIMETYPE_VIDEO_AVC) {
+            decoderName = DecoderLimits.candidatesFor(streamMime).firstOrNull()
+            DiagLog.i(TAG, "host chose codec $codec ($streamMime); decoder = $decoderName")
+        }
         val udpPort = input.readUnsignedShort()
         // v7: why the session was refused, which monitor it got, and the list.
         val deny = input.readUnsignedByte()
@@ -2110,7 +2142,7 @@ class StreamClient(
                         d = VideoDecoder(
                             decoderName, surface, videoWidth, videoHeight,
                             VideoDecoder.withStartCode(sps), VideoDecoder.withStartCode(pps),
-                            variant,
+                            variant, streamMime,
                         )
                         decoder = d
                     } catch (e: Exception) {

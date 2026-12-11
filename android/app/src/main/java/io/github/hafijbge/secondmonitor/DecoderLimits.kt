@@ -44,15 +44,33 @@ object DecoderLimits {
      * never emit output). The software decoder is the last resort.
      */
     fun candidates(): List<String> {
+        return candidatesFor(MediaFormat.MIMETYPE_VIDEO_AVC)
+    }
+
+    /**
+     * Every decoder on the device that can play [mimeType] (AVC / HEVC / AV1),
+     * hardware first. Used to pick a decoder once the host has told us which
+     * codec the stream actually carries.
+     */
+    fun candidatesFor(mimeType: String): List<String> {
         return MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
             .filter { info ->
                 !info.isEncoder && info.supportedTypes.any {
-                    it.equals(MediaFormat.MIMETYPE_VIDEO_AVC, true)
+                    it.equals(mimeType, true)
                 }
             }
             .sortedByDescending { isHardware(it) }
             .map { it.name }
             .distinct()
+    }
+
+    /**
+     * True when this device has at least one decoder for [mimeType]. This is
+     * what lets the client advertise FLAG_HEVC / FLAG_AV1 in its hello: we only
+     * ask the host to encode HEVC/AV1 when we can actually decode it.
+     */
+    fun supports(mimeType: String): Boolean {
+        return candidatesFor(mimeType).isNotEmpty()
     }
 
     /** True when [name] is a real, currently listed AVC decoder. */

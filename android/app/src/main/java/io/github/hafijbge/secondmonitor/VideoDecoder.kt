@@ -52,9 +52,15 @@ class VideoDecoder(
     sps: ByteArray,
     pps: ByteArray,
     variant: Int = VARIANT_LOW_LATENCY,
+    /**
+     * MediaFormat MIME of the stream: AVC, HEVC or AV1. The host picks the
+     * actual codec in its server hello; this must match it or the decoder
+     * rejects every frame. Defaults to AVC for the classic H.264 path.
+     */
+    val mimeType: String = MediaFormat.MIMETYPE_VIDEO_AVC,
 ) {
     private val codec: MediaCodec = codecName?.let { MediaCodec.createByCodecName(it) }
-        ?: MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+        ?: MediaCodec.createDecoderByType(mimeType)
     @Volatile private var running = true
     /** First failure on the codec thread; decode() rethrows it to trigger a rebuild. */
     @Volatile private var failure: Exception? = null
@@ -99,7 +105,7 @@ class VideoDecoder(
     private class AccessUnit(val data: ByteArray, val ptsUs: Long)
 
     init {
-        val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+        val format = MediaFormat.createVideoFormat(mimeType, width, height).apply {
             setByteBuffer("csd-0", ByteBuffer.wrap(sps))
             setByteBuffer("csd-1", ByteBuffer.wrap(pps))
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, width * height)

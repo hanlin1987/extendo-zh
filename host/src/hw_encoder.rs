@@ -29,7 +29,8 @@ use windows::Win32::Media::MediaFoundation::{
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
     MF_MT_SUBTYPE, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_INFO,
     MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFSTARTUP_LITE, MF_TRANSFORM_ASYNC,
-    MF_TRANSFORM_ASYNC_UNLOCK, MF_LOW_LATENCY, MF_VERSION, MFVideoFormat_H264, MFVideoFormat_NV12,
+    MF_TRANSFORM_ASYNC_UNLOCK, MF_LOW_LATENCY, MF_VERSION, MFVideoFormat_AV1,
+    MFVideoFormat_H264, MFVideoFormat_H265, MFVideoFormat_NV12,
     MFVideoInterlace_Progressive, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
     MFSampleExtension_CleanPoint,
     METransformHaveOutput, METransformNeedInput, MFT_CATEGORY_VIDEO_ENCODER,
@@ -48,6 +49,36 @@ use windows::Win32::System::Variant::{
 };
 
 use crate::backend::Frame;
+
+/// Which codec a hardware MFT actually ended up encoding as. Drives the
+/// NAL-type knowledge elsewhere (SPS/PPS re-attach, keyframe scan): H.264
+/// NAL types and H.265 NAL types differ, and AV1 uses OBUs, not NALs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Codec {
+    H264,
+    H265,
+    Av1,
+}
+
+impl Codec {
+    /// The wire byte the server hello carries for this codec.
+    pub fn wire(self) -> u8 {
+        match self {
+            Codec::H264 => crate::protocol::CODEC_H264,
+            Codec::H265 => crate::protocol::CODEC_H265,
+            Codec::Av1 => crate::protocol::CODEC_AV1,
+        }
+    }
+
+    /// The Media Foundation output subtype this codec encodes to.
+    fn subtype(self) -> GUID {
+        match self {
+            Codec::H264 => MFVideoFormat_H264,
+            Codec::H265 => MFVideoFormat_H265,
+            Codec::Av1 => MFVideoFormat_AV1,
+        }
+    }
+}
 
 /// How long to wait for the encoder to hand back a packet before giving up.
 const EVENT_TIMEOUT: Duration = Duration::from_secs(1);
@@ -133,6 +164,9 @@ pub struct HwEncoder {
     /// with older packets, so a single miss is normal; three in a row is not.
     force_idr_misses: u32,
     name: String,
+    /// The codec this MFT actually encodes as (H.264 / HEVC / AV1). Kept
+    /// separate from the `codec` field above, which is the ICodecAPI knob.
+    video_codec: Codec,
 }
 
 // COM interfaces are used from a single thread; the windows crate types are
@@ -155,10 +189,23 @@ fn size_candidates(w: usize, h: usize) -> Vec<(usize, usize)> {
 }
 
 impl HwEncoder {
-    pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self> {
+    /// Build a hardware encoder trying the requested codecs in order.
+    /// `want` lists the codecs the client asked for, best first (AV1, then
+    /// HEVC, then H.264). H.264 is always appended as the last resort: every
+    /// viewer understands it, so the session must end on it if nothing else
+    /// works. On return the encoder's actual codec is whichever one first
+    /// produced a working MFT; read it back with [`Self::codec`].
+    pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32, want: &[Codec]) -> Result<Self> {
+        // Dedup while preserving order; H.264 is the floor.
+        let mut order: Vec<Codec> = want.to_vec();
+        for c in [Codec::Av1, Codec::H265, Codec::H264] {
+            if !order.contains(&c) {
+                order.push(c);
+            }
+        }
         let mut last = None;
         for attempt in 0..3 {
-            match Self::try_new(width, height, fps, bitrate_bps) {
+            match Self::try_new(width, height, fps, bitrate_bps, &order) {
                 Ok(enc) => return Ok(enc),
                 Err(e) => {
                     // Only the "session budget" refusal is worth waiting for:
@@ -181,7 +228,7 @@ impl HwEncoder {
         Err(last.expect("loop always runs at least once"))
     }
 
-    fn try_new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self> {
+    fn try_new(width: u32, height: u32, fps: u32, bitrate_bps: u32, want: &[Codec]) -> Result<Self> {
         static MF_STARTED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
         MF_STARTED.get_or_init(|| unsafe {
             // Without this, Windows timers tick every ~15.6 ms and our
@@ -204,90 +251,93 @@ impl HwEncoder {
 
         let mut failures: Vec<String> = Vec::new();
         unsafe {
-            let mut activators = match enum_encoders(MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER) {
-                Ok(list) => list,
-                Err(e) => {
-                    let msg = format!("enumerating hardware encoders failed: {e:#}");
-                    set_last_error(msg.clone());
-                    bail!("{msg}");
-                }
-            };
-            if activators.is_empty() {
-                // Some Intel driver generations register their Quick Sync
-                // encoder without the "hardware" flag, which hides it from a
-                // hardware-only enumeration. Fall back to a full scan and keep
-                // only entries that name a GPU vendor.
-                log::info!(
-                    "no encoder is registered as hardware; scanning all encoders for a vendor one"
-                );
-                activators = enum_encoders(MFT_ENUM_FLAG_ALL)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|(_, name)| looks_like_hardware(name))
-                    .collect();
-            }
-            if activators.is_empty() {
-                let msg = "no hardware H.264 encoder was enumerated — the graphics driver exposes none. Install the vendor's current display driver (Intel: the DCH/UHD graphics driver; a \"Microsoft Basic Display Adapter\" has no encoder)";
-                set_last_error(msg);
-                bail!("{msg}");
-            }
-            log::info!(
-                "hardware H.264 encoders found: {}",
-                activators
-                    .iter()
-                    .map(|(_, name)| name.as_str())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            );
-
-            // Try every encoder, and for each one both the real size and the
-            // 16-aligned one: Intel Quick Sync rejects sizes it can't align,
-            // while NVIDIA encodes them fine.
-            for (activate, name) in &activators {
-                let name = name.clone();
-                for (w, h) in size_candidates(width, height) {
-                    let transform: IMFTransform = match activate.ActivateObject() {
-                        Ok(t) => t,
+            // Try each requested codec in turn. AV1/HEVC hardware is rare and
+            // vendor-specific, so a codec with no registered MFT simply yields
+            // to the next one; only the final H.264 failure is fatal.
+            for &codec in want {
+                let subtype = codec.subtype();
+                let mut activators =
+                    match enum_encoders_for(subtype, MFT_ENUM_FLAG_HARDWARE | MFT_ENUM_FLAG_SORTANDFILTER)
+                    {
+                        Ok(list) => list,
                         Err(e) => {
-                            failures.push(format!("{name}: cannot activate ({e})"));
-                            break;
+                            failures.push(format!("enumerating {codec:?} encoders: {e:#}"));
+                            continue;
                         }
                     };
-                    match Self::init(
-                        transform,
-                        Some(activate.clone()),
-                        name.clone(),
-                        (width, height),
-                        (w, h),
-                        fps,
-                        bitrate_bps,
-                    ) {
-                        Ok(enc) => {
-                            if (w, h) != (width, height) {
-                                log::warn!(
-                                    "{name} only accepts {}x{}, so the picture is padded from {}x{} (the extra {}x{} pixels repeat the edge)",
-                                    w,
-                                    h,
-                                    width,
-                                    height,
-                                    w - width,
-                                    h - height
-                                );
+                if activators.is_empty() {
+                    // Some Intel driver generations register their Quick Sync
+                    // encoder without the "hardware" flag, which hides it from
+                    // a hardware-only enumeration.
+                    activators = enum_encoders_for(subtype, MFT_ENUM_FLAG_ALL)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|(_, name)| looks_like_hardware(name))
+                        .collect();
+                }
+                if activators.is_empty() {
+                    log::info!("no hardware {codec:?} encoder found (this GPU may lack it)");
+                    continue;
+                }
+                log::info!(
+                    "hardware {codec:?} encoders found: {}",
+                    activators
+                        .iter()
+                        .map(|(_, name)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                );
+
+                // Try every encoder, and for each one both the real size and
+                // the 16-aligned one: Intel Quick Sync rejects sizes it can't
+                // align, while NVIDIA encodes them fine.
+                for (activate, name) in &activators {
+                    let name = name.clone();
+                    for (w, h) in size_candidates(width, height) {
+                        let transform: IMFTransform = match activate.ActivateObject() {
+                            Ok(t) => t,
+                            Err(e) => {
+                                failures.push(format!("{name}: cannot activate ({e})"));
+                                break;
                             }
-                            log::info!("hardware H.264 encoder: {name}");
-                            set_last_error("");
-                            return Ok(enc);
-                        }
-                        Err(e) => {
-                            // Give the *failed* attempt's session back too.
-                            // A refused NVENC session is still allocated for a
-                            // moment; leaving one behind per attempt is how a
-                            // single bad connection used to poison every
-                            // session that followed.
-                            let _ = activate.ShutdownObject();
-                            let reason = format!("{name} @ {w}x{h}: {e:#}");
-                            log::debug!("hardware encoder candidate failed: {reason}");
-                            failures.push(reason);
+                        };
+                        match Self::init(
+                            transform,
+                            Some(activate.clone()),
+                            name.clone(),
+                            (width, height),
+                            (w, h),
+                            fps,
+                            bitrate_bps,
+                            codec,
+                        ) {
+                            Ok(enc) => {
+                                if (w, h) != (width, height) {
+                                    log::warn!(
+                                        "{name} only accepts {}x{}, so the picture is padded from {}x{} (the extra {}x{} pixels repeat the edge)",
+                                        w,
+                                        h,
+                                        width,
+                                        height,
+                                        w - width,
+                                        h - height
+                                    );
+                                }
+                                log::info!("hardware {codec:?} encoder: {name}");
+                                set_last_error("");
+                                return Ok(enc);
+                            }
+                            Err(e) => {
+                                // Give the *failed* attempt's session back too.
+                                // A refused NVENC session is still allocated for a
+                                // moment; leaving one behind per attempt is how a
+                                // single bad connection used to poison every
+                                // session that followed.
+                                let _ = activate.ShutdownObject();
+                                let reason = format!("{name} @ {w}x{h}: {e:#}");
+                                log::debug!("hardware encoder candidate failed: {reason}");
+                                failures.push(reason);
+                            }
                         }
                     }
                 }
@@ -295,11 +345,11 @@ impl HwEncoder {
         }
 
         let msg = if failures.is_empty() {
-            "hardware encoder initialisation failed without a specific error; see the log".to_string()
+            "no hardware encoder was enumerated — the graphics driver exposes none".to_string()
         } else {
             failures.join("; ")
         };
-        log::warn!("no usable hardware H.264 encoder: {msg}");
+        log::warn!("no usable hardware encoder: {msg}");
         set_last_error(msg.clone());
         bail!("{msg}");
     }
@@ -312,6 +362,7 @@ impl HwEncoder {
         enc: (usize, usize),
         fps: u32,
         bitrate_bps: u32,
+        codec: Codec,
     ) -> Result<Self> {
         let (src_w, src_h) = src;
         let (w, h) = enc;
@@ -358,14 +409,19 @@ impl HwEncoder {
             }
             let out_type = MFCreateMediaType()?;
             out_type.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-            out_type.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)?;
+            out_type.SetGUID(&MF_MT_SUBTYPE, &codec.subtype())?;
             out_type.SetUINT64(&MF_MT_FRAME_SIZE, pack_size(w, h))?;
             out_type.SetUINT64(&MF_MT_FRAME_RATE, pack_rate(fps, 1))?;
             if attempt == 0 {
                 out_type.SetUINT32(&MF_MT_AVG_BITRATE, bitrate_bps)?;
             }
             if attempt >= 2 {
-                out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+                // H.264 wants a spelled-out profile as the last resort.
+                // HEVC/AV1 MFTs generally accept the plain subtype and have no
+                // equivalent knob we reliably carry here; leave them alone.
+                if codec == Codec::H264 {
+                    out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32)?;
+                }
             }
             match transform.SetOutputType(0, &out_type, 0) {
                 Ok(()) => {
@@ -380,8 +436,8 @@ impl HwEncoder {
         }
         if !accepted {
             match last_out_type_error {
-                Some(e) => bail!("SetOutputType (H264): {e}"),
-                None => bail!("SetOutputType (H264) rejected"),
+                Some(e) => bail!("SetOutputType ({codec:?}): {e}"),
+                None => bail!("SetOutputType ({codec:?}) rejected"),
             }
         }
 
@@ -398,8 +454,8 @@ impl HwEncoder {
 
         // Low-latency knobs; every vendor honours a different subset, so
         // failures are logged and ignored.
-        let codec: Option<ICodecAPI> = transform.cast().ok();
-        if let Some(codec) = &codec {
+        let codec_api: Option<ICodecAPI> = transform.cast().ok();
+        if let Some(codec) = &codec_api {
             let _ = set_u32(
                 codec,
                 &CODECAPI_AVEncCommonRateControlMode,
@@ -482,7 +538,7 @@ impl HwEncoder {
             transform,
             activate,
             events,
-            codec,
+            codec: codec_api,
             width: w,
             height: h,
             src_width: src_w,
@@ -500,6 +556,7 @@ impl HwEncoder {
             force_idr_ignored: false,
             force_idr_misses: 0,
             name,
+            video_codec: codec,
         })
     }
 
@@ -509,6 +566,12 @@ impl HwEncoder {
 
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// The codec this MFT actually ended up encoding as. The server hello
+    /// echoes this back to the viewer so it picks the right decoder.
+    pub fn codec(&self) -> Codec {
+        self.video_codec
     }
 
     /// True when `frame` can't be fed to this encoder without rebuilding it.
@@ -579,27 +642,71 @@ impl HwEncoder {
     /// parameter sets and re-attaching them to every IDR fixes this
     /// regardless of what the driver decides to do.
     fn ensure_idr_params(&mut self, out: &mut Vec<u8>) {
-        let nals = scan_nals(out);
-        let has_sps = nals.iter().any(|&(_, _, t)| t == 7);
-        let has_pps = nals.iter().any(|&(_, _, t)| t == 8);
-        if has_sps && has_pps {
-            let s = nals
-                .iter()
-                .find(|&&(_, _, t)| t == 7)
-                .map(|&(s, _, _)| s)
-                .unwrap_or(0);
-            let e = nals
-                .iter()
-                .find(|&&(_, _, t)| t == 8)
-                .map(|&(_, e, _)| e)
-                .unwrap_or(out.len());
-            self.params = out[s..e.max(s)].to_vec();
-            return;
-        }
-        if nals.iter().any(|&(_, _, t)| t == 5) && !self.params.is_empty() {
-            let mut with = std::mem::take(&mut self.params);
-            with.extend_from_slice(out);
-            *out = with;
+        // NAL-type knowledge is codec-specific:
+        //   H.264: SPS=7, PPS=8, IDR=5
+        //   H.265/HEVC: VPS=32, SPS=33, PPS=34, IDR_W_RADL=19 / IDR_N_LP=20
+        //   AV1: uses OBUs, not NALs - this re-attach dance does not apply.
+        match self.video_codec {
+            Codec::H264 => {
+                let nals = scan_nals(out);
+                let has_sps = nals.iter().any(|&(_, _, t)| t == 7);
+                let has_pps = nals.iter().any(|&(_, _, t)| t == 8);
+                if has_sps && has_pps {
+                    let s = nals
+                        .iter()
+                        .find(|&&(_, _, t)| t == 7)
+                        .map(|&(s, _, _)| s)
+                        .unwrap_or(0);
+                    let e = nals
+                        .iter()
+                        .find(|&&(_, _, t)| t == 8)
+                        .map(|&(_, e, _)| e)
+                        .unwrap_or(out.len());
+                    self.params = out[s..e.max(s)].to_vec();
+                    return;
+                }
+                if nals.iter().any(|&(_, _, t)| t == 5) && !self.params.is_empty() {
+                    let mut with = std::mem::take(&mut self.params);
+                    with.extend_from_slice(out);
+                    *out = with;
+                }
+            }
+            Codec::H265 => {
+                let nals = scan_nals(out);
+                // HEVC NAL header is two bytes: (forbidden_zero_bit << 7) |
+                // (nal_unit_type << 1) | nuh_layer_id. scan_nals reads only the
+                // low 5 bits as if it were H.264, so the type it returns is
+                // doubled and shifted - mask it back to the real type.
+                let real = |t: u8| (t >> 1) & 0x3F;
+                let has_vps = nals.iter().any(|&(_, _, t)| real(t) == 32);
+                let has_sps = nals.iter().any(|&(_, _, t)| real(t) == 33);
+                let has_pps = nals.iter().any(|&(_, _, t)| real(t) == 34);
+                if has_vps && has_sps && has_pps {
+                    let s = nals
+                        .iter()
+                        .find(|&&(_, _, t)| real(t) == 32)
+                        .map(|&(s, _, _)| s)
+                        .unwrap_or(0);
+                    let e = nals
+                        .iter()
+                        .find(|&&(_, _, t)| real(t) == 34)
+                        .map(|&(_, e, _)| e)
+                        .unwrap_or(out.len());
+                    self.params = out[s..e.max(s)].to_vec();
+                    return;
+                }
+                if nals.iter().any(|&(_, _, t)| matches!(real(t), 19..=20))
+                    && !self.params.is_empty()
+                {
+                    let mut with = std::mem::take(&mut self.params);
+                    with.extend_from_slice(out);
+                    *out = with;
+                }
+            }
+            Codec::Av1 => {
+                // AV1 Bitstream contains its own sequence header in-band;
+                // there is no separate SPS/PPS to re-attach. Do nothing.
+            }
         }
     }
 
@@ -1006,11 +1113,16 @@ unsafe fn activate_name(activate: &IMFActivate) -> Option<String> {
     name
 }
 
-/// Enumerates every video encoder that outputs H.264, with its friendly name.
-unsafe fn enum_encoders(flags: MFT_ENUM_FLAG) -> Result<Vec<(IMFActivate, String)>> {
+/// Enumerate registered video encoders whose *output* subtype matches `want`.
+/// This is how we tell H.264 NVENC from an HEVC / AV1 MFT: both can be
+/// registered, and only the subtype discriminates them.
+unsafe fn enum_encoders_for(
+    want: GUID,
+    flags: MFT_ENUM_FLAG,
+) -> Result<Vec<(IMFActivate, String)>> {
     let out_type = MFT_REGISTER_TYPE_INFO {
         guidMajorType: MFMediaType_Video,
-        guidSubtype: MFVideoFormat_H264,
+        guidSubtype: want,
     };
     let mut count = 0u32;
     let mut acts: *mut Option<IMFActivate> = std::ptr::null_mut();

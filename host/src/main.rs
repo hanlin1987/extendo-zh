@@ -321,7 +321,7 @@ fn probe_encoders() {
         (1280, 720, 60),
     ] {
         let started = std::time::Instant::now();
-        let line = match hw_encoder::HwEncoder::new(w, h, fps, 3_000_000) {
+        let line = match hw_encoder::HwEncoder::new(w, h, fps, 3_000_000, &[hw_encoder::Codec::H264]) {
             Ok(_) => format!("OK    {w}x{h}@{fps} in {} ms\n", started.elapsed().as_millis()),
             Err(e) => {
                 let code = e
@@ -339,7 +339,7 @@ fn probe_encoders() {
     // dropping an encoder give the session back? Three in a row, each dropped
     // before the next one is created.
     for i in 0..3 {
-        match hw_encoder::HwEncoder::new(1080, 1728, 60, 3_000_000) {
+        match hw_encoder::HwEncoder::new(1080, 1728, 60, 3_000_000, &[hw_encoder::Codec::H264]) {
             Ok(enc) => {
                 drop(enc);
                 let _ = writeln!(out, "SEQ   #{i} OK (created, then dropped)");
@@ -358,7 +358,7 @@ fn probe_encoders() {
     // forever".
     let mut held = Vec::new();
     for i in 0..3 {
-        match hw_encoder::HwEncoder::new(1080, 1728, 60, 3_000_000) {
+        match hw_encoder::HwEncoder::new(1080, 1728, 60, 3_000_000, &[hw_encoder::Codec::H264]) {
             Ok(e) => {
                 held.push(e);
                 let _ = writeln!(out, "HOLD  #{} OK ({} alive)", i + 1, held.len());

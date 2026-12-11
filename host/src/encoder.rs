@@ -133,18 +133,38 @@ pub enum VideoEncoder {
 }
 
 impl VideoEncoder {
-    pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self> {
+    /// Build a hardware encoder honouring the viewer's codec preferences.
+    /// `want` is the ordered list of codecs the viewer asked for (best first);
+    /// H.264 is always the floor because only it has a software path here.
+    pub fn new(
+        width: u32,
+        height: u32,
+        fps: u32,
+        bitrate_bps: u32,
+        want: &[crate::hw_encoder::Codec],
+    ) -> Result<Self> {
         // The reason matters: a silent fallback hides "another app is holding
         // the NVENC session" behind a bare "software" badge in the GUI.
         #[cfg(windows)]
-        match crate::hw_encoder::HwEncoder::new(width, height, fps, bitrate_bps) {
+        match crate::hw_encoder::HwEncoder::new(width, height, fps, bitrate_bps, want) {
             Ok(e) => return Ok(Self::Hw(e)),
             Err(err) => log::warn!(
                 "hardware encoder unavailable ({}); falling back to software",
                 format!("{err:#}")
             ),
         }
+        // Software encoder here is always H.264: openh264 is H.264-only.
         Ok(Self::Sw(H264Encoder::new(width, height, fps, bitrate_bps)?))
+    }
+
+    /// The codec this stream is actually carrying. Software fallback is always
+    /// H.264; hardware is whatever MFT first answered (AV1 / HEVC / H.264).
+    pub fn codec(&self) -> crate::hw_encoder::Codec {
+        match self {
+            #[cfg(windows)]
+            Self::Hw(e) => e.codec(),
+            _ => crate::hw_encoder::Codec::H264,
+        }
     }
 
     pub fn new_sw(width: u32, height: u32, fps: u32, bitrate_bps: u32) -> Result<Self> {

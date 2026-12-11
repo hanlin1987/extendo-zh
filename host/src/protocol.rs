@@ -39,7 +39,13 @@ pub const AUTH_DENIED: u8 = 2;
 pub const DEFAULT_PORT: u16 = 52020;
 pub const DISCOVERY_PORT: u16 = 52021;
 pub const DISCOVERY_QUERY: &[u8] = b"SMON_DISCOVER";
+/// Video codec actually carried in the stream (server hello codec byte).
+/// H.264 is the only codec every viewer understands; HEVC and AV1 are
+/// negotiated: a viewer that did not ask for them never receives them, so an
+/// old viewer's "unsupported codec" check stays satisfied.
 pub const CODEC_H264: u8 = 1;
+pub const CODEC_H265: u8 = 2;
+pub const CODEC_AV1: u8 = 3;
 
 // Host -> client
 pub const MSG_VIDEO: u8 = 1;
@@ -134,6 +140,11 @@ pub const FLAG_CURSOR_CHANNEL: u8 = 16;
 /// would hand a v6 viewer bytes it would try to parse as the next message
 /// header; a viewer that sets this flag is guaranteed to know about it.
 pub const FLAG_WANT_ADDRS: u8 = 32;
+/// Client hello flag: this viewer can decode HEVC (H.265). Honoured only
+/// when the host's hardware can encode it; otherwise the stream stays H.264.
+pub const FLAG_HEVC: u8 = 64;
+/// Client hello flag: this viewer can decode AV1. Same rules as [`FLAG_HEVC`].
+pub const FLAG_AV1: u8 = 128;
 
 /// Largest client message we accept; file chunks are the biggest.
 const MAX_CLIENT_PAYLOAD: u32 = 1024 * 1024;
@@ -229,13 +240,14 @@ pub fn write_server_hello(
     screens: &[ScreenInfo],
     assigned: u8,
     deny: u8,
+    codec: u8,
 ) -> io::Result<()> {
     let mut buf = Vec::with_capacity(16);
     buf.extend_from_slice(MAGIC);
     buf.push(version);
     buf.extend_from_slice(&width.to_be_bytes());
     buf.extend_from_slice(&height.to_be_bytes());
-    buf.push(CODEC_H264);
+    buf.push(codec);
     buf.extend_from_slice(&udp_port.to_be_bytes());
     if version >= 7 {
         buf.push(deny);

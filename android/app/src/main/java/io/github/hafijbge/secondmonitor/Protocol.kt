@@ -80,7 +80,15 @@ object Protocol {
     const val DISCOVERY_PORT = 52021
     const val DISCOVERY_QUERY = "SMON_DISCOVER"
     const val DISCOVERY_REPLY = "SMON_HOST"
+    /** Video codec carried in the stream (server hello codec byte). */
     const val CODEC_H264 = 1
+    const val CODEC_H265 = 2
+    const val CODEC_AV1 = 3
+
+    /** Client hello flag: this device can decode HEVC. Older hosts ignore it. */
+    const val FLAG_HEVC = 64
+    /** Client hello flag: this device can decode AV1. Older hosts ignore it. */
+    const val FLAG_AV1 = 128
 
     // Host -> client
     const val MSG_VIDEO = 1

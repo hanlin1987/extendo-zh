@@ -403,7 +403,7 @@ fn refuse(
 ) -> Result<()> {
     if version >= 7 {
         let infos = screen_infos(shared, screens, 0xFF);
-        protocol::write_server_hello(w, version, 0, 0, 0, &infos, 0xFF, deny)?;
+        protocol::write_server_hello(w, version, 0, 0, 0, &infos, 0xFF, deny, protocol::CODEC_H264)?;
         w.flush()?;
     }
     anyhow::bail!("{name}: {why}")
@@ -608,6 +608,15 @@ fn serve(
         hello.flags,
         hello.flags & protocol::FLAG_CURSOR_OVERLAY != 0,
         hello.flags & protocol::FLAG_CURSOR_CHANNEL != 0
+    );
+
+    // The codec preference itself is rebuilt inside stream_video from the
+    // same hello flags; logged here only so the negotiation is visible up
+    // front (AV1/HEVC requested -> actually answered H.264).
+    log::info!(
+        "{name}: viewer codec flags: AV1={}, HEVC={}",
+        hello.flags & protocol::FLAG_AV1 != 0,
+        hello.flags & protocol::FLAG_HEVC != 0
     );
 
     let fps = if hello.fps > 0 {
@@ -1223,6 +1232,19 @@ fn stream_video(
     let mut encoder: Option<VideoEncoder> = None;
     let mut last: Option<Frame> = None;
     let started = Instant::now();
+    // Codecs this viewer can decode, read straight off its hello flags.
+    // Mirrors the list built in client_loop; H.264 is always the floor.
+    let want_codecs: Vec<crate::hw_encoder::Codec> = {
+        let mut v = Vec::new();
+        if hello.flags & protocol::FLAG_AV1 != 0 {
+            v.push(crate::hw_encoder::Codec::Av1);
+        }
+        if hello.flags & protocol::FLAG_HEVC != 0 {
+            v.push(crate::hw_encoder::Codec::H265);
+        }
+        v.push(crate::hw_encoder::Codec::H264);
+        v
+    };
     // The viewer's number is a budget on the wire. UDP video had to hold 20%
     // of it back for Reed-Solomon parity shards; TCP carries the encoder's
     // output verbatim, so the whole budget now buys picture instead of
@@ -1441,7 +1463,7 @@ fn stream_video(
             last_hw_probe = Instant::now();
             // Throwaway probe: rebuild only when hardware really comes up at
             // this size, so a still-exhausted NVENC costs one try per 30s.
-            if let Ok(probe) = VideoEncoder::new(frame.width, frame.height, fps, wire_to_encode(bitrate)) {
+            if let Ok(probe) = VideoEncoder::new(frame.width, frame.height, fps, wire_to_encode(bitrate), &want_codecs) {
                 if probe.is_hw() {
                     log::info!("a hardware encoder is available again; switching back");
                     rebuild = true;
@@ -1449,10 +1471,14 @@ fn stream_video(
             }
         }
         if rebuild {
-            let e = VideoEncoder::new(frame.width, frame.height, fps, wire_to_encode(bitrate));
+            let e = VideoEncoder::new(frame.width, frame.height, fps, wire_to_encode(bitrate), &want_codecs);
             let hw = e.as_ref().map(|e| e.is_hw()).unwrap_or(false);
             let e = e?;
             let (w, h) = e.size();
+            // The codec this stream is actually carrying - the viewer picks
+            // its decoder from this byte. H.264 is the only guaranteed value;
+            // HEVC/AV1 only appear when the GPU can encode them.
+            let wire_codec = e.codec().wire();
             {
                 let mut writer = out.writer.lock().unwrap();
                 if !out.is_ready() {
@@ -1466,6 +1492,7 @@ fn stream_video(
                         &infos,
                         screen,
                         protocol::DENY_NONE,
+                        wire_codec,
                     )?;
                     // v0.5.4: the viewer asked for every route to this PC, not
                     // just the one it dialled. Sent here because this is where
