@@ -190,15 +190,16 @@ fn size_candidates(w: usize, h: usize) -> Vec<(usize, usize)> {
 
 impl HwEncoder {
     /// Build a hardware encoder trying the requested codecs in order.
-    /// `want` lists the codecs the client asked for, best first (AV1, then
-    /// HEVC, then H.264). H.264 is always appended as the last resort: every
+    /// `want` lists the codecs the client asked for, best first (HEVC, then
+    /// AV1, then H.264). H.264 is always appended as the last resort: every
     /// viewer understands it, so the session must end on it if nothing else
     /// works. On return the encoder's actual codec is whichever one first
     /// produced a working MFT; read it back with [`Self::codec`].
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32, want: &[Codec]) -> Result<Self> {
         // Dedup while preserving order; H.264 is the floor.
+        // HEVC 先于 AV1：AV1 MFT 忽略 force-IDR，安卓端等不到关键帧。
         let mut order: Vec<Codec> = want.to_vec();
-        for c in [Codec::Av1, Codec::H265, Codec::H264] {
+        for c in [Codec::H265, Codec::Av1, Codec::H264] {
             if !order.contains(&c) {
                 order.push(c);
             }

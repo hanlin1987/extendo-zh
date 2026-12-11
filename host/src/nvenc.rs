@@ -885,5 +885,11 @@ impl Drop for NvencEncoder {
 /// True when `nvEncodeAPI64.dll` can be loaded and the driver answers. Useful
 /// for the GUI to decide whether to offer NVENC as an option.
 pub fn available() -> bool {
+    // NVENC FFI 仍是实验性的：结构体布局还没和官方头文件逐字段对齐，
+    // 真机调用 nvEncOpenEncodeSessionEx 会踩内存段错误。
+    // 必须显式 SMON_NVENC=1 才启用。
+    if std::env::var_os("SMON_NVENC").is_none() {
+        return false;
+    }
     load().is_ok()
 }

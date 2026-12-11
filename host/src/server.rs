@@ -1235,12 +1235,14 @@ fn stream_video(
     // Codecs this viewer can decode, read straight off its hello flags.
     // Mirrors the list built in client_loop; H.264 is always the floor.
     let want_codecs: Vec<crate::hw_encoder::Codec> = {
+        // HEVC 优先于 AV1：AV1 MFT 忽略 force-IDR，安卓端解码器永远等不到
+        // 关键帧（转圈）；HEVC MFT 的 force-IDR 正常工作。
         let mut v = Vec::new();
-        if hello.flags & protocol::FLAG_AV1 != 0 {
-            v.push(crate::hw_encoder::Codec::Av1);
-        }
         if hello.flags & protocol::FLAG_HEVC != 0 {
             v.push(crate::hw_encoder::Codec::H265);
+        }
+        if hello.flags & protocol::FLAG_AV1 != 0 {
+            v.push(crate::hw_encoder::Codec::Av1);
         }
         v.push(crate::hw_encoder::Codec::H264);
         v
