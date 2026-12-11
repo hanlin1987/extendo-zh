@@ -914,19 +914,11 @@ class StreamClient(
             .replaceFirstChar { it.uppercase() }
             .toByteArray(Charsets.UTF_8).take(60).toByteArray()
         val viaUsb = host == "127.0.0.1" || host == "::1" || host == "localhost"
+        // 方向 A（v0.7.3）：改回主机画指针（烤进视频帧），不再走独立通道。
+        // 原因：Moonlight 验证过，主机本地画指针延迟更低（~5ms），
+        // 客户端画指针（~30ms）主要慢在主机采样节流 + 客户端重绘。
+        // 代价：指针刷新率 = 视频帧率（30fps 档时指针也 30fps）。
         var flags = Protocol.FLAG_CURSOR_OVERLAY
-        // v0.3.11: video is back on TCP. Input stays on UDP - a lost touch
-        // packet is one lost event, while a lost video packet is a broken
-        // picture that survives until the next IDR.
-        //
-        // FLAG_UDP_VIDEO is deliberately not set. Both sides still implement
-        // the UDP path (host video_udp.rs, here receiveVideoUdp) and it returns
-        // the moment this flag does - but it costs a reference frame on every
-        // loss, and WiFi loses packets in bursts, not one at a time.
-        // The arrow is drawn here, from MSG_CURSOR (v0.3.24). FLAG_CURSOR_OVERLAY
-        // stays for older hosts, which honour it by drawing the arrow into the
-        // frames; a host that knows this flag uses the channel instead.
-        flags = flags or Protocol.FLAG_CURSOR_CHANNEL
         if (!viaUsb) flags = flags or Protocol.FLAG_UDP_INPUT
         if (request.clipboard) flags = flags or Protocol.FLAG_CLIPBOARD
         // v0.5.7: ask the PC for its address table. IPv4 and IPv6 cannot be

@@ -862,16 +862,12 @@ fn attempt_connect(
             // Video does not: a lost datagram is a broken picture that lasts
             // until the next IDR, so it is served over TCP.
             //
-            // v0.4.1: ask for the pointer to be drawn into the frames. This
-            // window hides its own cursor while streaming, so the arrow the
-            // user sees has to come from the host - otherwise there is no
-            // pointer at all (and, on a secondary monitor, none of the
-            // pointer's real position either).
-            // v0.4.5：指针改走独立通道。OVERLAY 仍然声明 —— 主机只有在
-            // 收到 CHANNEL 时才会走通道；两个都带上，旧主机就退回"画进帧"，
-            // 新主机则按通道发，不会画出两支。
+            // 方向 A（v0.7.3）：改回主机画指针（烤进视频帧），不再走独立通道。
+            // 原因：Moonlight 验证过，主机本地画指针延迟更低（~5ms），
+            // 客户端画指针（~30ms）主要慢在主机采样节流 + 客户端重绘。
+            // 代价：指针刷新率 = 视频帧率（30fps 档时指针也 30fps），
+            // 但可以通过选 60fps 档缓解。
             flags: FLAG_CURSOR_OVERLAY
-                | FLAG_CURSOR_CHANNEL
                 | FLAG_UDP_INPUT
                 | if VIDEO_OVER_UDP { FLAG_UDP_VIDEO } else { 0 },
             // Explicit values beat the host defaults: a saved 120 fps or an
@@ -1440,7 +1436,7 @@ impl App {
                                         .add_sized(
                                             [24.0, 40.0],
                                             egui::Button::new(
-                                                egui::RichText::new("✕")
+                                                egui::RichText::new("×")
                                                     .size(13.0)
                                                     .color(TEXT_DIM),
                                             )
@@ -1499,7 +1495,7 @@ impl App {
                         if !rows.is_empty() {
                             section_card(
                                 ui,
-                                "🕘",
+                                "最近",
                                 "最近连接",
                                 "点一下直接连接：先试 IPv4，再试 IPv6，最后用域名。",
                                 |ui| {
@@ -1544,13 +1540,22 @@ impl App {
                                             TEXT_DIM,
                                         );
 
-                                        // 时钟图标 + 标题（画在左侧）
-                                        painter.text(
-                                            egui::pos2(row_rect.min.x + 22.0, row_rect.center().y),
-                                            egui::Align2::CENTER_CENTER,
-                                            "🕘",
-                                            egui::FontId::proportional(20.0),
-                                            PRIMARY_SOFT,
+                                        // 小圆钟图标（用 painter 画，避免 emoji 字体缺失）
+                                        let clock_center = egui::pos2(row_rect.min.x + 22.0, row_rect.center().y);
+                                        painter.circle_stroke(clock_center, 9.0, egui::Stroke::new(1.5, PRIMARY_SOFT));
+                                        painter.line_segment(
+                                            [
+                                                egui::pos2(clock_center.x, clock_center.y),
+                                                egui::pos2(clock_center.x, clock_center.y - 6.0),
+                                            ],
+                                            egui::Stroke::new(1.5, PRIMARY_SOFT),
+                                        );
+                                        painter.line_segment(
+                                            [
+                                                egui::pos2(clock_center.x, clock_center.y),
+                                                egui::pos2(clock_center.x + 4.0, clock_center.y),
+                                            ],
+                                            egui::Stroke::new(1.5, PRIMARY_SOFT),
                                         );
                                         painter.text(
                                             egui::pos2(row_rect.min.x + 54.0, row_rect.center().y),
@@ -1672,7 +1677,7 @@ impl App {
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                                 // 弯曲返回箭头（Material 风格：一条曲线 + 箭头头）
                                 let back = egui::Button::new(
-                                    egui::RichText::new("↩")
+                                    egui::RichText::new("←")
                                         .size(22.0)
                                         .color(TEXT),
                                 )
@@ -2043,17 +2048,9 @@ impl App {
             // 失焦收手这些都在里面处理。
             self.remote.pump(ctx, &video_resp, image_rect, &session);
 
-            // 指针画在画面之上：位置是主机给的归一化坐标，形状是主机给的
-            // 编号（1..16 对应 Windows 标准光标），全部本地重绘。
-            let pointer = session.cursor.lock().ok().and_then(|slot| slot.clone());
-            if let Some(pointer) = pointer {
-                let painter = ui_root.layer_painter(egui::LayerId::new(
-                    egui::Order::Foreground,
-                    egui::Id::new("extendo_pointer"),
-                ));
-                self.cursor_renderer
-                    .draw(ctx, &painter, image_rect, &pointer);
-            }
+            // 方向 A（v0.7.3）：主机画指针（烤进视频帧），客户端不再本地绘制。
+            // 主机 DXGI 会自动把 Windows 光标合成到桌面图像里，编码器烤进帧，
+            // 客户端只负责解码显示。指针延迟 = 网络往返（~5ms）。
 
             if !got_frame {
                 egui::Area::new(egui::Id::new("waiting_first_frame"))

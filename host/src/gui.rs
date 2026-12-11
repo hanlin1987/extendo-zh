@@ -327,7 +327,7 @@ impl App {
                     ui.add_space(10.0);
                 }
                 ui.horizontal(|ui| {
-                    pill(ui, "● 已连接", p.good);
+                    pill(ui, "已连接", p.good);
                     let via = if v.usb {
                         "USB 数据线".to_string()
                     } else {
@@ -1059,13 +1059,11 @@ impl App {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.horizontal(|ui| {
-                            // A dot stands in for the cable/wifi emoji, which
+                            // A colored dot stands in for the cable/wifi emoji, which
                             // no bundled font can draw.
-                            ui.label(
-                                RichText::new("●")
-                                    .size(14.0)
-                                    .color(if d.wifi { p.accent } else { p.muted }),
-                            );
+                            let dot_color = if d.wifi { p.accent } else { p.muted };
+                            let (rect, _) = ui.allocate_exact_size(egui::vec2(8.0, 8.0), egui::Sense::hover());
+                            ui.painter().circle_filled(rect.center(), 4.0, dot_color);
                             ui.vertical(|ui| {
                                 ui.label(RichText::new(&d.model).strong().color(p.text));
                                 let how = if d.wifi { format!("WiFi · {}", d.serial) } else { "USB 数据线".into() };
@@ -1078,7 +1076,7 @@ impl App {
                                 ui.spacing_mut().item_spacing.x = 6.0;
                                 ui.spacing_mut().button_padding.x = 9.0;
                                 if running {
-                                    if ui.button("■  停止").clicked() {
+                                    if ui.button("停止").clicked() {
                                         mirror::stop(&d.serial);
                                     }
                                     for (shape, tip, action) in [
@@ -1105,7 +1103,7 @@ impl App {
                                             }
                                         }
                                     });
-                                    ui.label(RichText::new("● 镜像中").color(p.good));
+                                    ui.label(RichText::new("镜像中").color(p.good));
                                 } else if ui
                                     .add(egui::Button::new(RichText::new("镜像").color(Color32::WHITE)).fill(p.accent))
                                     .clicked()

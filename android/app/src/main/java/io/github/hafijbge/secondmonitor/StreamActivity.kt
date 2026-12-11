@@ -543,6 +543,26 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
         shape: Int,
         image: CursorImage?,
     ) {
+        // v0.7.3：方向 A——主机把指针直接烘焙进视频帧（握手不再请求
+        // FLAG_CURSOR_CHANNEL），本地这层箭头整段停用，否则会和帧里的
+        // 指针叠成双箭头。MSG_CURSOR 仍照常读取丢弃（读循环靠它对齐流），
+        // 这里直接收工。
+        cursorView.visibility = View.GONE
+        return
+    }
+
+    // 方向 A 之后这段本地绘制整体弃用，仅保留在此便于以后回退；
+    // 不再被调用（onCursor 上面直接收工）。
+    @Suppress("unused")
+    private fun onCursorUnused(
+        visible: Boolean,
+        dragging: Boolean,
+        x: Float,
+        y: Float,
+        sourceWidth: Int,
+        shape: Int,
+        image: CursorImage?,
+    ) {
         runOnUiThread {
             val sw = surfaceView.width
             val sh = surfaceView.height
