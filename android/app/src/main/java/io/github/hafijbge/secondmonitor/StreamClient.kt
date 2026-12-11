@@ -107,6 +107,11 @@ class StreamClient(
         fun onStats(fps: Float, mbps: Float, queueMs: Int, hostSendMs: Int)
         /** A decoder config has proven itself on this device; remember it. */
         fun onDecoderConfig(codecName: String?, variant: Int)
+        /** Handshake settled: host chose codecMime (video/avc, video/hevc, video/av1)
+         *  and we picked decoderName to play it. Published the instant we read
+         *  the server hello 鈥?before any frame flows 鈥?so the UI can show
+         *  which path was negotiated. */
+        fun onCodecNegotiated(codecMime: String, decoderName: String?)
         fun onClosed(error: String?)
     }
 
@@ -1024,8 +1029,9 @@ class StreamClient(
         // offers those when we can decode them, so a first candidate must exist.
         if (streamMime != MediaFormat.MIMETYPE_VIDEO_AVC) {
             decoderName = DecoderLimits.candidatesFor(streamMime).firstOrNull()
-            DiagLog.i(TAG, "host chose codec $codec ($streamMime); decoder = $decoderName")
         }
+        DiagLog.i(TAG, "host chose codec $codec ($streamMime); decoder = $decoderName")
+        listener.onCodecNegotiated(streamMime, decoderName)
         val udpPort = input.readUnsignedShort()
         // v7: why the session was refused, which monitor it got, and the list.
         val deny = input.readUnsignedByte()

@@ -203,6 +203,18 @@ impl VideoEncoder {
         }
     }
 
+    /// Human-readable name of the encoder feeding the stream: a hardware MFT's
+    /// friendly name ("NVIDIA GeForce RTX 4060 Ti AV1 Encoder") or "openh264"
+    /// for the software fallback. Shown in the GUI so the user can verify
+    /// which codec path was negotiated.
+    pub fn encoder_name(&self) -> String {
+        match self {
+            Self::Sw(_) => "openh264".to_string(),
+            #[cfg(windows)]
+            Self::Hw(e) => e.name().to_string(),
+        }
+    }
+
     /// Asks for an IDR without tearing the encoder down.
     ///
     /// Software: sets a flag the next `encode` consumes.

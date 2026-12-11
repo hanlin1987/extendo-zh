@@ -797,6 +797,13 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
         Log.i(TAG, "decoder config (session only): codec $codecName variant $variant")
     }
 
+    override fun onCodecNegotiated(codecMime: String, decoderName: String?) {
+        runOnUiThread {
+            state.codec.value = codecMime
+            state.decoderName.value = decoderName ?: "默认解码器"
+        }
+    }
+
     override fun onStats(fps: Float, mbps: Float, queueMs: Int, hostSendMs: Int) {
         runOnUiThread {
             state.fps.floatValue = fps
@@ -1043,6 +1050,10 @@ class OverlayState {
     val showStats = mutableStateOf(false)
     /** Pointer as last reported ("有 x,y" / "无"), appended to the stats line. */
     val cursor = mutableStateOf("")
+    /** Codec the host actually sends ("video/avc", "video/hevc", "video/av1"). */
+    val codec = mutableStateOf("")
+    /** Hardware decoder name we'll play it with (e.g. "c2.nv.hevc.decoder"). */
+    val decoderName = mutableStateOf("")
     val inputMode = mutableStateOf(InputMode.DEFAULT)
     val keyboard = mutableStateOf(false)
     val modifiers = mutableStateListOf<Int>()

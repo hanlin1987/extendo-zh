@@ -1544,6 +1544,8 @@ fn stream_video(
                     v.height = h;
                     v.hw = hw;
                     v.hw_note = hw_failure_note(hw);
+                    v.codec = format!("{:?}", e.codec());
+                    v.encoder_name = e.encoder_name();
                 }
             });
             encoder = Some(e);
@@ -1580,6 +1582,8 @@ fn stream_video(
                         if let Some(v) = s.viewers.iter_mut().find(|v| v.screen == screen) {
                             v.hw = false;
                             v.hw_note = hw_failure_note(false);
+                            v.codec = "H264".to_string();
+                            v.encoder_name = "openh264".to_string();
                         }
                     });
                     keyframe.store(true, Ordering::Relaxed);

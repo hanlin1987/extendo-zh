@@ -257,6 +257,14 @@ pub struct Viewer {
     pub hw: bool,
     /// Why hardware encode is unavailable, when it is.
     pub hw_note: String,
+    /// Actual codec this stream carries: "H264" / "H265" / "AV1". Set when the
+    /// encoder is actually running; the empty default lets the GUI hide the
+    /// line until it has a real value.
+    pub codec: String,
+    /// Human-readable encoder name: the hardware MFT's friendly name or
+    /// "openh264" for the software fallback. Matches what encoder_name()
+    /// returns at the moment the Viewer status is published.
+    pub encoder_name: String,
     /// This session may inject the keyboard. Only one may: the desktop has a
     /// single keyboard focus, so a second sender types into whatever window
     /// it happens to be on. Given to the primary screen's viewer, or to the

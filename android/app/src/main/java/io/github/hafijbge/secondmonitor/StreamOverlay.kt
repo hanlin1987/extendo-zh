@@ -75,8 +75,14 @@ fun StreamOverlay(state: OverlayState, actions: OverlayActions) {
             // 最快的一帧多堵了多久（网络 + 接收窗口），`发送` 是 PC 写完一帧
             // 数据实际花的时间。前者涨说明链路在积压，后者涨说明 PC 的发送
             // 缓冲已经满了，两个都小才是"跟手"。
+            val codecTag = if (state.codec.value.isEmpty()) "" else {
+                val short = state.codec.value.substringAfterLast('/').uppercase()
+                val dec = state.decoderName.value.substringAfterLast('.')
+                if (dec.isNotEmpty()) " · $short · $dec" else " · $short"
+            }
             Text(
                 "${state.fps.floatValue.toInt()} fps · ${"%.1f".format(state.mbps.floatValue)} Mbit/s · ${state.resolution.value}" +
+                    codecTag +
                     " · 排队 ${state.queueMs.intValue}ms · 发送 ${state.hostSendMs.intValue}ms" +
                     if (pointer.isEmpty()) "" else " · 指针 $pointer",
                 color = Color.White,

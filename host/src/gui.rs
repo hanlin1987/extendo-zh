@@ -349,6 +349,13 @@ impl App {
                         RichText::new(format!("{} × {}", v.width, v.height)).color(p.muted),
                     );
                 }
+                if !v.codec.is_empty() {
+                    ui.label(
+                        RichText::new(format!("{} · {}", v.codec, v.encoder_name))
+                            .size(13.0)
+                            .color(p.muted),
+                    );
+                }
                 ui.add_space(8.0);
                 let mut hw_reason: Option<String> = None;
                 ui.horizontal(|ui| {
