@@ -126,6 +126,13 @@ object Protocol {
 
     // Both directions
     const val MSG_CLIPBOARD = 20
+    /**
+     * Client -> host: whether to keep baking the pointer into the frames.
+     * Payload: one byte, 0 = show, 1 = hide. The phone's touch mode asks the
+     * host to hide the arrow so a single-finger scroll doesn't show the real
+     * Windows cursor chasing the finger around the picture.
+     */
+    const val MSG_CURSOR_HIDDEN = 21
     const val MSG_FILE_BEGIN = 30
     const val MSG_FILE_DATA = 31
     const val MSG_FILE_END = 32

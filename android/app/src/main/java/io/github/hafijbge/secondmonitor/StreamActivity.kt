@@ -64,6 +64,8 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
     private val ui = Handler(Looper.getMainLooper())
 
     private var client: StreamClient? = null
+    /** 当前模式是否已让主机停画烘焙指针（方向 A 触控模式）。 */
+    private var cursorHiddenByMode = false
     // Keeps the tablet's WiFi out of power saving while the stream shows;
     // otherwise it dozes between packets and frames and touches arrive late.
     private var wifiLock: WifiManager.WifiLock? = null
@@ -179,6 +181,9 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
             state.modifiers.clear()
             state.modifiers.addAll(input.modifiers)
         }
+        // 会话起步就同步一次「触控 → 隐藏主机烘焙指针」的状态，避免从上次
+        // 的触控模式重连后，帧里先带一支箭头，等用户再切一次模式才消失。
+        cursorHiddenByMode = input.mode == InputMode.SCROLL
         state.inputMode.value = input.mode
         state.showStats.value = settings.showStats
         state.hostName.value = intent.getStringExtra(EXTRA_NAME) ?: host()
@@ -531,6 +536,9 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
         runOnUiThread {
             state.phase.value = Phase.STREAMING
             pushClipboard()
+            // 第一帧到手才真正把「触控 → 隐藏指针」状态推给主机：此前 client
+            // 还在握手，send 会丢；晚一帧补发只可能多看到半秒箭头，无害。
+            if (cursorHiddenByMode) client?.sendCursorHidden(true)
         }
     }
 
@@ -904,9 +912,15 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
             settings.inputMode = input.mode
             state.inputMode.value = input.mode
             state.message.value = input.mode.label + "模式"
-            // v0.6.9：主机在指针静止时不发 MSG_CURSOR，所以切进「触控」时
-            // 必须主动把上一模式残留的箭头抹掉，否则它会一直停在画面上。
-            if (input.mode == InputMode.SCROLL) {
+            // 方向 A：指针烤进视频帧。切进「触控」让主机停画指针（手指滚动
+            // 时不再有 Windows 箭头追手）；切回其它模式让主机继续画。本地这
+            // 层 cursorView 早已停用，但 GONE 一下能顺手清掉任何残留位图。
+            val hidden = input.mode == InputMode.SCROLL
+            if (hidden != cursorHiddenByMode) {
+                cursorHiddenByMode = hidden
+                client?.sendCursorHidden(hidden)
+            }
+            if (hidden) {
                 cursorView.visibility = View.GONE
                 state.cursor.value = "触控（指针已隐藏）"
             }

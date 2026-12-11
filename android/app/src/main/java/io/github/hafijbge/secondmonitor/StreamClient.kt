@@ -483,6 +483,17 @@ class StreamClient(
         out.write(bytes)
     }
 
+    /**
+     * Ask the host to stop (hidden = true) or resume (false) baking the
+     * pointer into the frames. Used by the touch mode so the real Windows
+     * arrow doesn't chase the finger around the picture.
+     */
+    fun sendCursorHidden(hidden: Boolean) = send { out ->
+        out.writeByte(Protocol.MSG_CURSOR_HIDDEN)
+        out.writeInt(1)
+        out.writeByte(if (hidden) 1 else 0)
+    }
+
     /** Streams a file to the host on a background thread. */
     fun sendFile(name: String, size: Long, open: () -> InputStream) {
         val id = nextFileId.getAndIncrement()

@@ -36,6 +36,7 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
         frames: slot,
         input: Arc::new(Mutex::new(Box::new(TestSink::default()) as Box<dyn InputSink>)),
         cursor: None,
+        cursor_hidden: Arc::new(AtomicBool::new(false)),
         stop: Some(Box::new(move || running.store(false, Ordering::Relaxed))),
     })
 }

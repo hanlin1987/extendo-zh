@@ -731,6 +731,9 @@ fn serve(
     let mut capture = backend::start(&req)?;
     let frames = capture.frames.clone();
     let input = capture.input.clone();
+    // Viewer's "hide the baked pointer" switch (touch mode); the reader thread
+    // below flips it on MSG_CURSOR_HIDDEN.
+    let cursor_hidden = capture.cursor_hidden.clone();
 
     let screen_desc = screens.get(screen as usize);
     let primary = screen_desc.is_some_and(|s| s.primary);
@@ -1012,6 +1015,10 @@ fn serve(
                             if let Some(c) = &clipboard {
                                 c.set(text);
                             }
+                        }
+                        Ok(ClientMessage::CursorHidden(hidden)) => {
+                            cursor_hidden.store(hidden, Ordering::Relaxed);
+                            log::info!("viewer asked to {} the baked pointer", if hidden { "hide" } else { "show" });
                         }
                         Ok(ClientMessage::FileBegin { id, size, name }) => {
                             incoming.begin(id, size, &name)

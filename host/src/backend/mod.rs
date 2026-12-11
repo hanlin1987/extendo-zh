@@ -168,6 +168,9 @@ pub struct Capture {
     pub input: Arc<Mutex<Box<dyn InputSink>>>,
     /// Set when the backend honoured `cursor_overlay`.
     pub cursor: Option<std::sync::mpsc::Receiver<CursorUpdate>>,
+    /// Viewer can ask the host to stop / resume baking the pointer into the
+    /// frames (touch mode). Shared with the capture thread: true = hide.
+    pub cursor_hidden: Arc<std::sync::atomic::AtomicBool>,
     stop: Option<Box<dyn FnOnce() + Send>>,
 }
 

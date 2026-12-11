@@ -332,7 +332,7 @@ pub fn diag() -> Result<Vec<String>> {    use windows::Win32::Graphics::Gdi::{En
         }
 
         // What duplication reports; this is what the capture path uses.
-        match Duplicator::new(o, false, None) {
+        match Duplicator::new(o, false, None, Arc::new(AtomicBool::new(false))) {
             Ok(d) => {
                 let desc = unsafe { d.dup.GetDesc() };
                 line.push_str(&format!(
@@ -605,6 +605,9 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
     let slot = Arc::new(FrameSlot::default());
     let rect = Arc::new(Mutex::new(target.rect));
     let running = Arc::new(AtomicBool::new(true));
+    // Viewer-driven "stop baking the pointer" switch (touch mode). Default is
+    // false: the arrow is drawn into the frames, exactly as before.
+    let cursor_hidden = Arc::new(AtomicBool::new(false));
     let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
     {
         let slot = slot.clone();
@@ -614,6 +617,7 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
         let mode = req.mode;
         let device = name.clone();
         let cursor_overlay = req.cursor_overlay;
+        let cursor_hidden = cursor_hidden.clone();
         thread::Builder::new().name("dxgi".into()).spawn(move || {
             // COM objects are not Send: re-enumerate inside the capture thread.
             let result = (|| -> Result<()> {
@@ -645,7 +649,7 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
                             "screen capture cancelled while the display was still held by another app"
                         ));
                     }
-                    match Duplicator::new(&target, cursor_overlay, cursor_tx.clone()) {
+                    match Duplicator::new(&target, cursor_overlay, cursor_tx.clone(), cursor_hidden.clone()) {
                         Ok(d) => break d,
                         Err(e) => {
                             attempts += 1;
@@ -689,6 +693,7 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
         // Set only when the viewer asked for the pointer as its own channel;
         // otherwise the arrow is drawn into the frames (or not shown at all).
         cursor: cursor_rx,
+        cursor_hidden,
         stop: Some(Box::new(move || {
             stop_flag.store(false, Ordering::Relaxed);
             if let Some(display) = parsec_display {
@@ -740,6 +745,9 @@ struct Duplicator {
     /// Set when the viewer draws the pointer itself: the position goes out as
     /// a [`CursorUpdate`] instead of being drawn into the picture.
     cursor_tx: Option<mpsc::Sender<CursorUpdate>>,
+    /// Viewer-driven "hide the baked pointer" switch: the phone's touch mode
+    /// tells the host to stop drawing the arrow into the frames.
+    cursor_hidden: Arc<AtomicBool>,
     /// Last pointer state handed to `cursor_tx`, so an unchanged pointer
     /// sends nothing. Coordinates are desktop ones plus "is it on this
     /// monitor", because a move within the same spot on another screen is not
@@ -800,6 +808,7 @@ impl Duplicator {
         target: &OutputInfo,
         cursor_overlay: bool,
         cursor_tx: Option<mpsc::Sender<CursorUpdate>>,
+        cursor_hidden: Arc<AtomicBool>,
     ) -> Result<Self> {
         unsafe {
             let mut device = None;
@@ -871,6 +880,7 @@ impl Duplicator {
                 cursor: (0, 0, false),
                 cursor_overlay,
                 cursor_tx,
+                cursor_hidden,
                 sent_cursor: None,
                 last_pointer_frame: Instant::now(),
                 last_cursor_send: Instant::now(),
@@ -940,9 +950,12 @@ impl Duplicator {
                 continue;
             };
             gone_since = None;
-            if let Ok(fresh) =
-                Duplicator::new(&target, self.cursor_overlay, self.cursor_tx.clone())
-            {
+            if let Ok(fresh) = Duplicator::new(
+                &target,
+                self.cursor_overlay,
+                self.cursor_tx.clone(),
+                self.cursor_hidden.clone(),
+            ) {
                 *self = fresh;
                 return Ok(());
             }
@@ -1192,7 +1205,7 @@ impl Duplicator {
                 // orientation; turn it by `Rotation` so everything after this
                 // (sizing, pointer placement) works in desktop space.
                 frame = rotate_frame(frame, self.rotation);
-                if !channel && self.cursor_overlay && here {
+                if !channel && self.cursor_overlay && here && !self.cursor_hidden.load(Ordering::Relaxed) {
                     // The desktop has exactly one pointer, so only the
                     // monitor it is actually on may draw it. Without this
                     // check a secondary screen kept a stale arrow in its
@@ -1201,6 +1214,10 @@ impl Duplicator {
                     // monitor's picture: subtract the monitor origin, the
                     // same way the rotation is already undone above so both
                     // live in desktop space.
+                    //
+                    // `cursor_hidden` skips the draw for the viewer's touch
+                    // mode: the pointer still lands under the finger, it
+                    // just isn't baked into the picture.
                     let (ox, oy) = self.origin;
                     draw_cursor(&mut frame, self.cursor.0 - ox, self.cursor.1 - oy);
                 }

@@ -81,6 +81,14 @@ pub const MSG_RATE: u8 = 17;
 
 // Both directions
 pub const MSG_CLIPBOARD: u8 = 20;
+/// Client -> host: whether to keep baking the pointer into the frames.
+///
+/// Direction A draws the pointer on the host (baked into the frames), so a
+/// phone that switches to "touch" mode - single-finger scroll - used to see
+/// the real Windows arrow chase the finger around the picture. That mode
+/// used to hide a locally-drawn arrow; now the client tells the host to stop
+/// baking it instead. Payload: one byte, 0 = show, 1 = hide.
+pub const MSG_CURSOR_HIDDEN: u8 = 21;
 pub const MSG_FILE_BEGIN: u8 = 30;
 pub const MSG_FILE_DATA: u8 = 31;
 pub const MSG_FILE_END: u8 = 32;
@@ -453,6 +461,9 @@ pub enum ClientMessage {
     /// Viewer-requested stream rate: fps and bitrate in kbps.
     Tune { fps: u16, bitrate_kbps: u32 },
     Clipboard(String),
+    /// Viewer asked the host to stop (true) or resume (false) baking the
+    /// pointer into the frames (touch mode vs. the others).
+    CursorHidden(bool),
     FileBegin {
         id: u32,
         size: u64,
@@ -550,6 +561,7 @@ fn parse_client_payload(kind: u8, p: &[u8]) -> io::Result<ClientMessage> {
             bitrate_kbps: u32_at(2),
         },
         MSG_CLIPBOARD => ClientMessage::Clipboard(String::from_utf8_lossy(&p).into_owned()),
+        MSG_CURSOR_HIDDEN => ClientMessage::CursorHidden(!p.is_empty() && p[0] != 0),
         MSG_FILE_BEGIN if p.len() >= 14 => {
             let name_len = u16::from_be_bytes([p[12], p[13]]) as usize;
             let name_end = (14 + name_len).min(p.len());
