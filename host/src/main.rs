@@ -11,6 +11,8 @@ mod encoder;
 mod files;
 #[cfg(windows)]
 mod hw_encoder;
+#[cfg(windows)]
+mod nvenc;
 mod gui;
 mod autostart;
 mod logging;

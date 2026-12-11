@@ -1107,6 +1107,7 @@ dependencies = [
  "egui",
  "if-addrs",
  "ksni",
+ "libloading",
  "log",
  "openh264",
  "pipewire",

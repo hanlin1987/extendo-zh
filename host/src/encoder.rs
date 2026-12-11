@@ -124,12 +124,61 @@ fn encoder_threads() -> u16 {
     (cpus / 2).clamp(2, 8) as u16
 }
 
+/// Convert BGRA frame to NV12 (Y plane + interleaved UV plane).
+/// NVENC needs NV12 input; MFT path does the same CPU-side conversion.
+/// Uses BT.601 limited range (16-235) to match the MFT path in
+/// `hw_encoder.rs::bgra_to_nv12` — same colour space so both hardware
+/// paths look identical on the viewer.
+fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize) -> Vec<u8> {
+    let mut nv12 = vec![0u8; width * height * 3 / 2];
+    let y_size = width * height;
+    for row in 0..height {
+        for col in 0..width {
+            let off = (row * width + col) * 4;
+            let b = bgra[off] as u32;
+            let g = bgra[off + 1] as u32;
+            let r = bgra[off + 2] as u32;
+            // BT.601 limited-range luma (matches hw_encoder.rs).
+            let y = (((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) as u8;
+            nv12[row * width + col] = y;
+            // UV (interleaved, 2x2 blocks averaged).
+            if row % 2 == 0 && col % 2 == 0 && row + 1 < height && col + 1 < width {
+                let uv_off = y_size + (row / 2 * width) + col;
+                // Sample the 2x2 block — average chroma, same as MFT path.
+                let p00 = off;
+                let p01 = off + 4;
+                let p10 = off + width * 4;
+                let p11 = off + width * 4 + 4;
+                let sr = bgra[p00 + 2] as i32
+                    + bgra[p01 + 2] as i32
+                    + bgra[p10 + 2] as i32
+                    + bgra[p11 + 2] as i32;
+                let sg = bgra[p00 + 1] as i32
+                    + bgra[p01 + 1] as i32
+                    + bgra[p10 + 1] as i32
+                    + bgra[p11 + 1] as i32;
+                let sb = bgra[p00] as i32
+                    + bgra[p01] as i32
+                    + bgra[p10] as i32
+                    + bgra[p11] as i32;
+                let u = (((-38 * sr - 74 * sg + 112 * sb + 512) >> 10) + 128) as u8;
+                let v = (((112 * sr - 94 * sg - 18 * sb + 512) >> 10) + 128) as u8;
+                nv12[uv_off] = u;
+                nv12[uv_off + 1] = v;
+            }
+        }
+    }
+    nv12
+}
+
 /// Hardware encoder when available, software fallback otherwise. Both feed
 /// the same H.264 stream shape, so the network code doesn't care.
 pub enum VideoEncoder {
     Sw(H264Encoder),
     #[cfg(windows)]
     Hw(crate::hw_encoder::HwEncoder),
+    #[cfg(windows)]
+    Nvenc(crate::nvenc::NvencEncoder),
 }
 
 impl VideoEncoder {
@@ -143,15 +192,54 @@ impl VideoEncoder {
         bitrate_bps: u32,
         want: &[crate::hw_encoder::Codec],
     ) -> Result<Self> {
-        // The reason matters: a silent fallback hides "another app is holding
-        // the NVENC session" behind a bare "software" badge in the GUI.
+        // Try NVENC first (direct FFI, bypasses the MFT layer that ignored
+        // force-keyframe on AV1). If every requested codec fails on NVENC,
+        // fall back to MFT — then to software.
         #[cfg(windows)]
-        match crate::hw_encoder::HwEncoder::new(width, height, fps, bitrate_bps, want) {
-            Ok(e) => return Ok(Self::Hw(e)),
-            Err(err) => log::warn!(
-                "hardware encoder unavailable ({}); falling back to software",
-                format!("{err:#}")
-            ),
+        {
+            if crate::nvenc::available() {
+                for codec in want {
+                    match crate::nvenc::NvencEncoder::new(width, height, fps, bitrate_bps, *codec) {
+                        Ok(e) => {
+                            log::info!(
+                                "NVENC {} encoder: {}",
+                                match codec {
+                                    crate::hw_encoder::Codec::H264 => "H.264",
+                                    crate::hw_encoder::Codec::H265 => "H.265",
+                                    crate::hw_encoder::Codec::Av1 => "AV1",
+                                },
+                                e.name()
+                            );
+                            return Ok(Self::Nvenc(e));
+                        }
+                        Err(err) => {
+                            log::warn!(
+                                "NVENC {} failed: {}",
+                                match codec {
+                                    crate::hw_encoder::Codec::H264 => "H.264",
+                                    crate::hw_encoder::Codec::H265 => "H.265",
+                                    crate::hw_encoder::Codec::Av1 => "AV1",
+                                },
+                                format!("{err:#}")
+                            );
+                        }
+                    }
+                }
+                log::warn!("NVENC unavailable for all requested codecs; trying MFT");
+            }
+            // The reason matters: a silent fallback hides "another app is holding
+            // the NVENC session" behind a bare "software" badge in the GUI.
+            match crate::hw_encoder::HwEncoder::new(width, height, fps, bitrate_bps, want) {
+                Ok(e) => return Ok(Self::Hw(e)),
+                Err(err) => log::warn!(
+                    "hardware encoder unavailable ({}); falling back to software",
+                    format!("{err:#}")
+                ),
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = want;
         }
         // Software encoder here is always H.264: openh264 is H.264-only.
         Ok(Self::Sw(H264Encoder::new(width, height, fps, bitrate_bps)?))
@@ -161,9 +249,11 @@ impl VideoEncoder {
     /// H.264; hardware is whatever MFT first answered (AV1 / HEVC / H.264).
     pub fn codec(&self) -> crate::hw_encoder::Codec {
         match self {
+            Self::Sw(_) => crate::hw_encoder::Codec::H264,
             #[cfg(windows)]
             Self::Hw(e) => e.codec(),
-            _ => crate::hw_encoder::Codec::H264,
+            #[cfg(windows)]
+            Self::Nvenc(e) => e.codec(),
         }
     }
 
@@ -176,6 +266,8 @@ impl VideoEncoder {
             Self::Sw(e) => e.size(),
             #[cfg(windows)]
             Self::Hw(e) => e.size(),
+            #[cfg(windows)]
+            Self::Nvenc(e) => e.size(),
         }
     }
 
@@ -184,6 +276,10 @@ impl VideoEncoder {
             Self::Sw(e) => e.needs_rebuild(frame),
             #[cfg(windows)]
             Self::Hw(e) => e.needs_rebuild(frame),
+            #[cfg(windows)]
+            Self::Nvenc(e) => {
+                (frame.width & !1) != e.size().0 || (frame.height & !1) != e.size().1
+            }
         }
     }
 
@@ -192,6 +288,33 @@ impl VideoEncoder {
             Self::Sw(e) => e.encode(frame, force_keyframe),
             #[cfg(windows)]
             Self::Hw(e) => e.encode(frame, force_keyframe),
+            #[cfg(windows)]
+            Self::Nvenc(e) => {
+                let (w, h) = e.size();
+                // NVENC needs NV12 input. BGRA frame may have odd dimensions
+                // — crop to even (matches the software encoder's behaviour).
+                let even_w = (frame.width & !1) as usize;
+                let even_h = (frame.height & !1) as usize;
+                // If source and encoder sizes differ, crop into a temp buffer.
+                let bgra: Vec<u8> = if frame.width as usize == even_w
+                    && frame.height as usize == even_h
+                    && even_w == w as usize
+                    && even_h == h as usize
+                {
+                    frame.bgra.clone()
+                } else {
+                    let mut cropped = Vec::with_capacity(even_w * even_h * 4);
+                    for row in 0..even_h {
+                        let start = row * frame.width as usize * 4;
+                        cropped.extend_from_slice(
+                            &frame.bgra[start..start + even_w * 4],
+                        );
+                    }
+                    cropped
+                };
+                let nv12 = bgra_to_nv12(&bgra, w as usize, h as usize);
+                e.encode(&nv12, force_keyframe)
+            }
         }
     }
 
@@ -200,18 +323,22 @@ impl VideoEncoder {
             Self::Sw(_) => false,
             #[cfg(windows)]
             Self::Hw(_) => true,
+            #[cfg(windows)]
+            Self::Nvenc(_) => true,
         }
     }
 
     /// Human-readable name of the encoder feeding the stream: a hardware MFT's
-    /// friendly name ("NVIDIA GeForce RTX 4060 Ti AV1 Encoder") or "openh264"
-    /// for the software fallback. Shown in the GUI so the user can verify
-    /// which codec path was negotiated.
+    /// friendly name ("NVIDIA GeForce RTX 4060 Ti AV1 Encoder"), NVENC direct
+    /// FFI name, or "openh264" for the software fallback. Shown in the GUI so
+    /// the user can verify which codec path was negotiated.
     pub fn encoder_name(&self) -> String {
         match self {
             Self::Sw(_) => "openh264".to_string(),
             #[cfg(windows)]
             Self::Hw(e) => e.name().to_string(),
+            #[cfg(windows)]
+            Self::Nvenc(e) => e.name(),
         }
     }
 
@@ -230,6 +357,10 @@ impl VideoEncoder {
             Self::Sw(e) => e.request_keyframe(),
             #[cfg(windows)]
             Self::Hw(_) => {}
+            #[cfg(windows)]
+            Self::Nvenc(_) => {
+                // NVENC gets an IDR via encode(frame, force_keyframe=true).
+            }
         }
     }
 
@@ -245,6 +376,8 @@ impl VideoEncoder {
                 e.set_rate(fps, bitrate_bps);
                 true
             }
+            #[cfg(windows)]
+            Self::Nvenc(_) => false,
         }
     }
 }
