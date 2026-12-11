@@ -12,8 +12,8 @@
 //! * **可打印字符只走 `Event::Text`**，字母/数字键不重复发 keysym，否则一个字
 //!   会打两遍（VK 一次 + Unicode 一次）。只有按住 Ctrl/Alt 时才改用 keysym，
 //!   这样 Ctrl+C、Alt+Tab 这类组合键才到得了主机。
-//! * Esc 不转发：它是本地的「断开连接」键（v0.4.3），转发会连主机上的程序
-//!   一起关掉。
+//! * Ctrl+Alt+Shift+Q 不转发：它是本地的「断开连接」组合键（Moonlight 风格），
+//!   转发会连主机上的程序一起关掉。
 //!
 //! 只在窗口有焦点时发送。失焦、切换会话、断开时把所有按下的键松开，免得主机
 //! 那边卡住一个按住不放的左键或者 Ctrl。
@@ -67,7 +67,7 @@ impl RemoteInput {
     /// 把这一帧的输入交给主机。
     ///
     /// `resp` 是覆盖画面矩形的那块可交互区域，`rect` 是画面本身（不含黑边）。
-    pub fn pump(&mut self, ctx: &egui::Context, resp: &Response, rect: egui::Rect, session: &Session) {
+    pub fn pump(&mut self, ctx: &egui::Context, resp: &Response, rect: egui::Rect, session: &Session, capture_system_keys: bool) {
         let focused = ctx.input(|i| i.focused);
         if !focused {
             // 失焦了就别再往里发，也别让主机以为键还按着。
@@ -161,8 +161,8 @@ impl RemoteInput {
                     }
                 }
                 egui::Event::Key { key, pressed, modifiers, .. } => {
-                    // Esc 是本地退出，永远不转发。
-                    if key == Key::Escape {
+                    // Ctrl+Alt+Shift+Q 是本地退出组合键，永远不转发。
+                    if key == Key::Q && modifiers.ctrl && modifiers.alt && modifiers.shift {
                         continue;
                     }
                     if let Some(keysym) = special_keysym(key) {
@@ -170,10 +170,14 @@ impl RemoteInput {
                         // 按下和松开都要原样送过去。
                         session.send_key(keysym, pressed);
                     } else if modifiers.ctrl || modifiers.alt {
-                        // Ctrl+C / Alt+Tab：必须按虚拟键码走，Unicode 注入不认。
-                        if let Some(keysym) = command_keysym(key) {
-                            session.send_key(keysym, pressed);
+                        // 捕获系统快捷键开关：关时 Alt+Tab / Win 键放行给 Windows，
+                        // 不转发给主机；开时（默认）和 Ctrl+C 一样转发。
+                        if capture_system_keys && pressed {
+                            if let Some(keysym) = command_keysym(key) {
+                                session.send_key(keysym, pressed);
+                            }
                         }
+                        // 开关关时直接放行（不转发），让 Windows 自己处理。
                     }
                     // 其余可打印键交给 Event::Text，这里不重复发。
                 }

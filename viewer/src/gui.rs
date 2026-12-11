@@ -10,6 +10,7 @@ struct SettingsStore {
     clipboard_sync: bool,
     show_stats: bool,
     auto_reconnect: bool,
+    capture_system_keys: bool,
 }
 
 impl SettingsStore {
@@ -485,6 +486,7 @@ pub struct App {
     clipboard_sync: bool,
     show_stats: bool,
     auto_reconnect: bool,
+    capture_system_keys: bool,
     /// 键鼠转发（v0.6.1）：指针位置、三个键、滚轮、键盘。
     ///
     /// 里面记着「上一次发到哪」「哪几个键在主机上按着」，所以换会话必须
@@ -539,6 +541,7 @@ impl App {
             clipboard_sync: saved.clipboard_sync,
             show_stats: saved.show_stats,
             auto_reconnect: saved.auto_reconnect,
+            capture_system_keys: saved.capture_system_keys,
             remote: crate::remote_input::RemoteInput::default(),
         }
     }
@@ -1026,17 +1029,19 @@ impl eframe::App for App {
         self.poll_connect(&ctx);
         self.poll_frames(&ctx);
         self.paint(ui, &ctx);
-        // Esc = 断开当前会话，回到登录界面（v0.4.3）。
-        // 屏幕上不再有任何按钮，Esc 是串流时唯一的出路，所以它必须随叫随到：
+        // Ctrl+Alt+Shift+Q = 断开当前会话，回到登录界面（Moonlight 风格）。
+        // 屏幕上不再有任何按钮，这个组合键是串流时唯一的出路，所以它必须随叫随到：
         // 串流中按、连接中（黑屏转圈、连不上）按，都回到主机列表。
-        // Esc 是唯一一个只在本机生效的键（`remote_input` 里显式跳过），
+        // 它是唯一一个只在本机生效的键（`remote_input` 里显式跳过），
         // 其余键都转发给主机，所以本地拦它不会干扰主机上的程序。
         if matches!(
             self.phase,
             Phase::Streaming { .. } | Phase::Connecting { .. }
-        ) && ctx.input(|i| i.key_pressed(egui::Key::Escape))
-        {
-            log::info!("本地按了 Esc：断开连接，回到登录界面");
+        ) && ctx.input(|i| {
+            i.key_pressed(egui::Key::Q)
+                && i.modifiers.ctrl && i.modifiers.alt && i.modifiers.shift
+        }) {
+            log::info!("本地按了 Ctrl+Alt+Shift+Q：断开连接，回到登录界面");
             self.action = Some(Action::Back);
         }
         if let Some(action) = self.action.take() {
@@ -1115,6 +1120,7 @@ impl App {
                     clipboard_sync: self.clipboard_sync,
                     show_stats: self.show_stats,
                     auto_reconnect: self.auto_reconnect,
+                    capture_system_keys: self.capture_system_keys,
                 }.save();
                 self.phase = Phase::Home { hosts: Vec::new(), scanning: true };
                 self.start_scan();
@@ -1836,6 +1842,7 @@ impl App {
                                 toggle_row(ui, "同步剪贴板", "在一台设备上复制，在另一台上粘贴", &mut self.clipboard_sync);
                                 toggle_row(ui, "性能悬浮窗", "显示帧率和带宽", &mut self.show_stats);
                                 toggle_row(ui, "自动重连", "连接中断时自动重试", &mut self.auto_reconnect);
+                                toggle_row(ui, "捕获系统键盘快捷键", "Alt+Tab / Win 键转发给主机；关闭时放行给 Windows", &mut self.capture_system_keys);
                                 ui.add_space(8.0);
                                 ui.label(egui::RichText::new("看哪块屏").strong().size(14.0));
                                 ui.add_space(4.0);
@@ -2046,7 +2053,7 @@ impl App {
             // —— 键鼠转发（v0.6.1）——
             // 位置按 image_rect 归一化，与主机的 `move_to` 一一对应；按键松开、
             // 失焦收手这些都在里面处理。
-            self.remote.pump(ctx, &video_resp, image_rect, &session);
+            self.remote.pump(ctx, &video_resp, image_rect, &session, self.capture_system_keys);
 
             // 方向 A（v0.7.3）：主机画指针（烤进视频帧），客户端不再本地绘制。
             // 主机 DXGI 会自动把 Windows 光标合成到桌面图像里，编码器烤进帧，
