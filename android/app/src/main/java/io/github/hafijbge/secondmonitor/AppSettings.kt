@@ -271,7 +271,7 @@ class AppSettings(context: Context) {
         get() = prefs.getInt("custom_bitrate", 12)
         set(v) = prefs.edit().putInt("custom_bitrate", v).apply()
 
-    /** 默认「触控」模式（v0.6.6）：新装机即得像平板一样滑动翻页。 */
+    /** 默认「触控」模式（v0.6.6）：新装机即得像客户端一样滑动翻页。 */
     var inputMode: InputMode
         get() = enumPref("input_mode", InputMode.DEFAULT)
         set(v) = prefs.edit().putString("input_mode", v.name).apply()
@@ -301,7 +301,7 @@ class AppSettings(context: Context) {
     /**
      * 看哪一块屏（v0.6.0）：主屏 / 副屏 / 自动。
      *
-     * 一台电脑接两块屏时，笔记本选主屏、平板选副屏，两边各看一块。
+     * 一台电脑接两块屏时，笔记本选主屏、客户端选副屏，两边各看一块。
      * 选了副屏但电脑只接了一块屏时，PC 会明确拒绝而不是悄悄给主屏——
      * 两个人各看一块屏的时候，分错屏比连不上更难发现。
      */

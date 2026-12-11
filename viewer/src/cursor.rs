@@ -579,16 +579,6 @@ fn inside(q: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64), eps: f64) 
     d1 >= -eps && d2 >= -eps && d3 >= -eps
 }
 
-fn signed_area(points: &[Pos2]) -> f32 {
-    let mut a = 0.0;
-    for i in 0..points.len() {
-        let p = points[i];
-        let q = points[(i + 1) % points.len()];
-        a += p.x * q.y - q.x * p.y;
-    }
-    a * 0.5
-}
-
 
 
 

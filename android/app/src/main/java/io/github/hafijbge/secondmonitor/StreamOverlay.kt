@@ -167,7 +167,7 @@ private fun PairingCard(state: OverlayState, actions: OverlayActions, modifier: 
             Icon(Icons.Default.Lock, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(36.dp))
             Spacer(Modifier.height(12.dp))
             Text(
-                if (verify) "新电脑：请核对验证码" else "请在电脑上允许这台平板",
+                if (verify) "新电脑：请核对验证码" else "请在电脑上允许这台设备",
                 style = MaterialTheme.typography.titleLarge,
                 color = Color.White,
             )
@@ -176,7 +176,7 @@ private fun PairingCard(state: OverlayState, actions: OverlayActions, modifier: 
                 if (verify) {
                     "请确认 ${state.hostName.value} 上的 Extendo 窗口显示此验证码（Screen → Security）。"
                 } else {
-                    "电脑正在询问是否允许这台平板连接。请确认其显示相同的验证码，然后选择“始终允许”。"
+                    "电脑正在询问是否允许这台设备连接。请确认其显示相同的验证码，然后选择“始终允许”。"
                 },
                 style = MaterialTheme.typography.bodyMedium,
                 color = Color(0xFFB0B3C6),

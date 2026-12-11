@@ -30,7 +30,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
     MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
     MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL,
-    MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY,
+    MOUSEINPUT, MOUSE_EVENT_FLAGS, VIRTUAL_KEY, MapVirtualKeyW, MAPVK_VK_TO_VSC,
 };
 use windows::Win32::UI::Input::Pointer::{
     InjectTouchInput, InitializeTouchInjection, POINTER_FLAG_DOWN, POINTER_FLAG_INCONTACT,
@@ -1393,7 +1393,7 @@ fn cursor_shape_id(hcursor: HCURSOR) -> Option<CursorShape> {
 ///    的像素保持透明。只有整个 alpha 通道全 0 的老式光标才退回用 AND 掩码
 ///    判断透明。原实现逐像素判断 `a != 0`，于是 Blender 切刀工具那种
 ///    "有 alpha、透明区 a=0、AND 掩码全 0" 的彩色光标，透明区被填成
-///    不透明的黑色 (RGB=0) —— 就是平板上看到的黑块。
+///    不透明的黑色 (RGB=0) —— 就是客户端上看到的黑块。
 ///
 /// 2. **单色光标的反色像素**（AND=1 XOR=1，I-beam 那种）：画成白色，不再
 ///    描一圈黑边。原实现给每个反色像素的 3×3 邻域补不透明黑像素当描边，
@@ -1962,13 +1962,18 @@ impl InputSink for MouseInput {
             KEYEVENTF_KEYUP
         };
         let input = match keysym_to_vk(keysym) {
-            Some(vk) => KEYBDINPUT {
-                wVk: VIRTUAL_KEY(vk),
-                wScan: 0,
-                dwFlags: up,
-                time: 0,
-                dwExtraInfo: 0,
-            },
+            Some(vk) => {
+                // 带上硬件扫描码：Adobe / 游戏 / 低级钩子会校验 scan code，
+                // wScan=0 被当成软件合成事件直接忽略。
+                let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+                KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: scan,
+                    dwFlags: up,
+                    time: 0,
+                    dwExtraInfo: 0,
+                }
+            }
             None => {
                 let cp = if keysym >= 0x0100_0000 {
                     keysym - 0x0100_0000
@@ -2003,6 +2008,7 @@ fn keysym_to_vk(keysym: u32) -> Option<u16> {
         0xff08 => 0x08,                                     // BackSpace
         0xff09 => 0x09,                                     // Tab
         0xff0d => 0x0d,                                     // Return
+        0x20 => 0x20,                                       // Space (VK_SPACE)
         0xff1b => 0x1b,                                     // Escape
         0xffff => 0x2e,                                     // Delete
         0xff50 => 0x24,                                     // Home

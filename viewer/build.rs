@@ -51,11 +51,11 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "Extendo"
-      VALUE "FileDescription", "Extendo - 副屏客户端"
+      VALUE "FileDescription", "Extendo - 客户端"
       VALUE "FileVersion", "{version}"
       VALUE "InternalName", "extendo-viewer"
       VALUE "OriginalFilename", "extendo-viewer.exe"
-      VALUE "ProductName", "Extendo 副屏客户端"
+      VALUE "ProductName", "Extendo 客户端"
       VALUE "ProductVersion", "{version}"
     END
   END

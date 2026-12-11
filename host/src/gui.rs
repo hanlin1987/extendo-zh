@@ -1332,7 +1332,7 @@ impl App {
             ui.add_space(6.0);
             shortcut_grid(ui, p, mirror::SHORTCUTS);
         });
-        self.card(ui, "客户端手势（第二屏幕）", |_, ui| {
+        self.card(ui, "客户端手势", |_, ui| {
             shortcut_grid(
                 ui,
                 p,

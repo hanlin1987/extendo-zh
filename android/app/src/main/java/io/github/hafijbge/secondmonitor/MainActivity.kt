@@ -275,7 +275,7 @@ private fun HomeScreen(
                 SectionCard(
                     icon = Icons.Default.Wifi,
                     title = "WiFi",
-                    subtitle = "平板与电脑必须处于同一网络。",
+                    subtitle = "设备与电脑必须处于同一网络。",
                     action = {
                         IconButton(onClick = { scan() }, enabled = !scanning) {
                             Icon(Icons.Default.Refresh, contentDescription = "重新搜索")
@@ -793,7 +793,7 @@ private fun SettingsScreen(settings: AppSettings, onBack: () -> Unit) {
                     Text(
                         when (inputMode) {
                             InputMode.SCROLL ->
-                                "像在平板上用：单指滑动翻页（内容跟手，松手带惯性）· 轻点点击 · 双击放大 · 长按菜单。触摸时箭头隐藏，电脑上的鼠标一动箭头自动出现；要主动移动指针请用「鼠标」模式。"
+                                "单指滑动翻页（内容跟手，松手带惯性）· 轻点点击 · 双击放大 · 长按菜单。触摸时箭头隐藏，电脑上的鼠标一动箭头自动出现；要主动移动指针请用「鼠标」模式。"
                             InputMode.TOUCH ->
                                 "直接触摸电脑屏幕：点在哪就点在哪。在 GNOME 上支持捏合和滑动手势。"
                             InputMode.TRACKPAD ->

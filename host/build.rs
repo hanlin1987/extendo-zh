@@ -51,7 +51,7 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "Extendo"
-      VALUE "FileDescription", "Extendo - 平板当第二块屏"
+      VALUE "FileDescription", "Extendo - 扩展或镜像电脑屏幕"
       VALUE "FileVersion", "{version}"
       VALUE "InternalName", "extendo"
       VALUE "OriginalFilename", "extendo.exe"

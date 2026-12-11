@@ -167,7 +167,7 @@ pub fn accept(
 /// error:1000008b:SSL routines:DECRYPTION_FAILED_OR_BAD_RECORD_MAC
 /// ```
 ///
-/// 平板上的表现就是"本来好好的，突然弹一屏 BoringSSL 错误再断开"。
+/// 客户端上的表现就是"本来好好的，突然弹一屏 BoringSSL 错误再断开"。
 ///
 /// 现在的组合是：socket 恢复阻塞写（见 `server.rs`），一次 `write_tls` 要么
 /// 整块交出去、要么返回真实错误，不存在"不知道发了多少"的中间态；真死链由

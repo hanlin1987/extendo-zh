@@ -246,7 +246,7 @@ use crate::hosts::{fingerprint_hex, HostBook};
 use crate::net::{self, Host, Session};
 use crate::protocol::{
     ClientHello, DEFAULT_PORT, FLAG_CURSOR_CHANNEL, FLAG_CURSOR_OVERLAY, FLAG_UDP_INPUT,
-    FLAG_UDP_VIDEO, SCREEN_AUTO, VIDEO_OVER_UDP,
+    FLAG_UDP_VIDEO, VIDEO_OVER_UDP,
 };
 use crate::tls::{pairing_code, TrustStore};
 
@@ -431,8 +431,6 @@ pub struct App {
     reconnect_at: Option<std::time::Instant>,
     /// Shown on the black connecting screen while a failed attempt is retried.
     retry_note: Option<String>,
-    /// 吸附控制条上一帧的屏幕位置：判断鼠标是否悬停在条上（保持展开）。
-    bar_rect: Option<egui::Rect>,
     /// Connect deferred until the fullscreen resize has landed, so the first
     /// handshake already asks for the fullscreen shape (no reconnect flash).
     /// Holds the host, the earliest attempt, and the size seen last frame: as
@@ -483,8 +481,6 @@ pub struct App {
     resolution_choice: u8,
     /// 缩放（1.0~2.5，步进0.25）。
     scale: f32,
-    /// 输入模式：0=触控 1=触控板 2=鼠标。
-    input_mode: u8,
     /// 功能开关。
     clipboard_sync: bool,
     show_stats: bool,
@@ -521,7 +517,6 @@ impl App {
             last_host: None,
             reconnect_at: None,
             retry_note: None,
-            bar_rect: None,
             pending_connect: None,
             book: HostBook::load(),
             last_fp: String::new(),
@@ -541,7 +536,6 @@ impl App {
             custom_bitrate: saved.custom_bitrate,  // Mbps
             resolution_choice: saved.resolution_choice, // 本设备最佳
             scale: saved.scale,
-            input_mode: 0,      // 触控
             clipboard_sync: saved.clipboard_sync,
             show_stats: saved.show_stats,
             auto_reconnect: saved.auto_reconnect,
@@ -1702,27 +1696,30 @@ impl App {
                             ];
                             for (value, label) in res_choices {
                                 let selected = self.resolution_choice == value;
-                                let dot = if selected { "● " } else { "○ " };
-                                let clicked = egui::Frame::default()
-                                    .fill(Color32::TRANSPARENT)
-                                    .corner_radius(8.0)
-                                    .inner_margin(egui::Margin::symmetric(10, 4))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(dot)
-                                                    .strong()
-                                                    .color(if selected { ACCENT } else { TEXT_DIM }),
-                                            );
-                                            ui.label(
-                                                egui::RichText::new(label)
-                                                    .color(if selected { TEXT } else { TEXT_DIM }),
-                                            );
-                                        });
-                                    })
-                                    .response
-                                    .clicked();
-                                if clicked {
+                                let (row_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), 32.0),
+                                    egui::Sense::click(),
+                                );
+                                let painter = ui.painter_at(row_rect);
+                                if selected {
+                                    painter.rect_filled(row_rect, 8.0, SURFACE_HIGH);
+                                }
+                                let dot_x = row_rect.min.x + 18.0;
+                                let dot_y = row_rect.center().y;
+                                if selected {
+                                    painter.circle_filled(egui::pos2(dot_x, dot_y), 5.0, ACCENT);
+                                } else {
+                                    painter.circle_stroke(egui::pos2(dot_x, dot_y), 5.0, egui::Stroke::new(1.5, TEXT_DIM));
+                                }
+                                painter.text(
+                                    egui::pos2(dot_x + 14.0, dot_y),
+                                    egui::Align2::LEFT_CENTER,
+                                    label,
+                                    egui::FontId::proportional(14.0),
+                                    if selected { TEXT } else { TEXT_DIM },
+                                );
+                                let resp = ui.interact(row_rect, egui::Id::new(("res", value)), egui::Sense::click());
+                                if resp.clicked() {
                                     self.resolution_choice = value;
                                 }
                             }
@@ -1753,33 +1750,42 @@ impl App {
                             ];
                             for (value, label, desc) in q_choices {
                                 let selected = self.quality == value;
-                                let clicked = egui::Frame::default()
-                                    .fill(Color32::TRANSPARENT)
-                                    .corner_radius(12.0)
-                                    .inner_margin(egui::Margin::symmetric(10, 6))
-                                    .show(ui, |ui| {
-                                        ui.horizontal(|ui| {
-                                            ui.label(
-                                                egui::RichText::new(if selected { "● " } else { "○ " })
-                                                    .strong()
-                                                    .color(if selected { ACCENT } else { TEXT_DIM }),
-                                            );
-                                            ui.vertical(|ui| {
-                                                ui.label(
-                                                    egui::RichText::new(label)
-                                                        .strong()
-                                                        .size(14.0)
-                                                        .color(if selected { TEXT } else { TEXT_DIM }),
-                                                );
-                                                ui.label(
-                                                    egui::RichText::new(desc).size(11.5).color(TEXT_DIM),
-                                                );
-                                            });
-                                        });
-                                    })
-                                    .response
-                                    .clicked();
-                                if clicked {
+                                let row_h = 44.0;
+                                let (row_rect, _) = ui.allocate_exact_size(
+                                    egui::vec2(ui.available_width(), row_h),
+                                    egui::Sense::click(),
+                                );
+                                let painter = ui.painter_at(row_rect);
+                                if selected {
+                                    painter.rect_filled(row_rect, 12.0, SURFACE_HIGH);
+                                }
+                                // 圆点
+                                let dot_x = row_rect.min.x + 20.0;
+                                let dot_y = row_rect.center().y;
+                                if selected {
+                                    painter.circle_filled(egui::pos2(dot_x, dot_y), 5.0, ACCENT);
+                                } else {
+                                    painter.circle_stroke(egui::pos2(dot_x, dot_y), 5.0, egui::Stroke::new(1.5, TEXT_DIM));
+                                }
+                                // 文字
+                                let text_x = dot_x + 16.0;
+                                painter.text(
+                                    egui::pos2(text_x, row_rect.min.y + 8.0),
+                                    egui::Align2::LEFT_TOP,
+                                    label,
+                                    egui::FontId::proportional(14.0),
+                                    if selected { TEXT } else { TEXT_DIM },
+                                );
+                                painter.text(
+                                    egui::pos2(text_x, row_rect.min.y + 26.0),
+                                    egui::Align2::LEFT_TOP,
+                                    desc,
+                                    egui::FontId::proportional(11.5),
+                                    TEXT_DIM,
+                                );
+                                // 真正的交互
+                                let resp = ui.interact(row_rect, egui::Id::new(("quality", value)), egui::Sense::click());
+                                if resp.clicked() {
                                     self.quality = value;
                                 }
                                 ui.add_space(2.0);

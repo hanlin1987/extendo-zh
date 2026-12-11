@@ -144,7 +144,7 @@ class InputController(private val view: View, private val client: () -> StreamCl
         scrollTouching || SystemClock.elapsedRealtime() - lastTouchMoveAt < TOUCH_MOVE_HIDE_MS
 
     /**
-     * 「触控」模式：像在平板上用，单指滑动翻页。
+     * 「触控」模式：像在客户端上用，单指滑动翻页。
      *
      * 手指落下先把指针移到触点，滚轮就滚在手指这一块（"点哪滑哪"）；但画面上
      * 这个箭头在触控模式下是隐藏的（StreamActivity.onCursor），所以看着并不跳。

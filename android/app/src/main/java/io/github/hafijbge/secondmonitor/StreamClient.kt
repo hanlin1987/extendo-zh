@@ -233,7 +233,7 @@ class StreamClient(
      * 用户的感受就是"一连上就卡，延迟好几秒"。
      *
      * 现在用户选的值只当**上限**（[capKbps]），开局按 0.08 bit/像素走——
-     * 桌面文字刚读得清的那条线，这台平板 1080x1726@30 大约 4.6 Mbit/s。
+     * 桌面文字刚读得清的那条线，这台客户端 1080x1726@30 大约 4.6 Mbit/s。
      * 控制器每 2 秒最多上爬一步（v0.3.42 提速：离上限远就翻倍），链路
      * 撑得住的话十秒内就到用户设的上限；撑不住就停在实际能承受的地方，
      * 而不是一上来先噎死一次。
@@ -289,7 +289,7 @@ class StreamClient(
      * v0.3.43: 链路堵住之后，接收缓冲里那些**已经过时**的帧。
      *
      * TCP 卡住两秒，恢复时会把这期间缓冲下来的帧一次性送到——如果照单
-     * 全收，平板就是把这 2 秒历史当成实时画面播一遍，此后每一帧都晚
+     * 全收，客户端就是把这 2 秒历史当成实时画面播一遍，此后每一帧都晚
      * 2 秒，直到下次重连。所以积压超过阈值就整帧丢掉，并且只等下一个
      * 关键帧（丢 P 帧会破坏参考链，必须从 IDR 重新开始）。
      */
@@ -388,7 +388,7 @@ class StreamClient(
      */
     private fun friendly(e: Exception): String {
         val text = e.message.orEmpty()
-        // 已经是中文的（"电脑未允许这台平板连接。"这类）原样给用户看。
+        // 已经是中文的（"电脑未允许这台客户端连接。"这类）原样给用户看。
         if (text.any { it.code > 0x2E80 }) return text
         return when {
             e is java.net.SocketTimeoutException -> "网络超时，正在重新连接…"
@@ -844,7 +844,7 @@ class StreamClient(
      * 0.3.39 给 socket 装了 6 秒 soTimeout 用来发现死链，可它同时把"卡一下"
      * 也算成了"死掉了"：TCP 一次重传退避就能安静 1–3 秒，WiFi 上抖一下、
      * 路由器换信道更是常有的事。超时一抛，`readLoop` 外层就把整个会话拆掉，
-     * 平板重新握手、重建解码器、等新 IDR——而链路两秒后就恢复了。诊断日志
+     * 客户端重新握手、重建解码器、等新 IDR——而链路两秒后就恢复了。诊断日志
      * 里 `SocketTimeoutException: Read timed out` / `EOFException` /
      * `Connection reset` 轮流出现、一分钟断四五次，就是这么来的。
      *
@@ -965,7 +965,7 @@ class StreamClient(
             when (input.readUnsignedByte()) {
                 Protocol.AUTH_OK -> break
                 Protocol.AUTH_PENDING -> listener.onWaitingForApproval(code)
-                else -> throw IOException("电脑未允许这台平板连接。")
+                else -> throw IOException("电脑未允许这台客户端连接。")
             }
         }
         pendingTrust?.let { trust.trust(it, host) }

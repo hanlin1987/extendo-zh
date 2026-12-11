@@ -544,7 +544,7 @@ fn serve(
     // 握手与配对阶段留一个写超时，推流阶段不要（v0.3.39）。
     //
     // 推流阶段必须是阻塞写：超时之后 rustls 拿不到"到底写进去多少"，任何
-    // 重试都会把密文写重，平板那边就是 `DECRYPTION_FAILED_OR_BAD_RECORD_MAC`
+    // 重试都会把密文写重，客户端那边就是 `DECRYPTION_FAILED_OR_BAD_RECORD_MAC`
     // （详见 `tls::flush_tls` 的注释）。真死链由会话看门狗关 socket 来终结。
     //
     // 握手这一段还留在同一把监听线程里（`serve` 是串行调用的），一次卡死就
@@ -781,10 +781,10 @@ fn serve(
     // 每秒钟检查一次"上一次成功写出密文是多久以前"，超过时限就关 socket，
     // 阻塞的写立刻报错、会话收尾、backlog 里的新连接被接进来。
     //
-    // v0.3.41 从八秒放到二十秒。八秒的取法在 0.3.39 是"比平板的六秒读超时
+    // v0.3.41 从八秒放到二十秒。八秒的取法在 0.3.39 是"比客户端的六秒读超时
     // 晚一点"，可真实链路上一次 TCP 重传退避就能安静 3–7 秒（WiFi 掉一下、
     // 邻居路由重选、蓝牙共存抢时隙），八秒把它判成断线，于是每抖一次就
-    // 拆一次会话：平板那边 `EOFException` / `Connection reset` 轮流出现，
+    // 拆一次会话：客户端那边 `EOFException` / `Connection reset` 轮流出现，
     // 用户看到的是"一直在重连"。二十秒只兜住真正死掉的连接，抖动交给 TCP
     // 自己重传。
     {
@@ -795,7 +795,7 @@ fn serve(
         thread::Builder::new()
             .name("session-watchdog".into())
             .spawn(move || {
-                // 从"这一侧开始推流"算起，不是从 accept 算起：新平板要在电脑上
+                // 从"这一侧开始推流"算起，不是从 accept 算起：新客户端要在电脑上
                 // 点同意，用户可能离开好几分钟，那段时间一个字节都不发是正常的。
                 let mut ready_since: Option<Instant> = None;
                 loop {

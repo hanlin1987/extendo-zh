@@ -887,7 +887,7 @@ fn read_loop(
 ) {
     let mut frames = 0u64;
     let mut bytes = 0u64;
-    let mut shown = (0usize, 0usize);
+    let shown = (0usize, 0usize);
     let mut seen_kinds: Vec<u8> = Vec::new();
     loop {
         match protocol::read_message(&mut reader) {
