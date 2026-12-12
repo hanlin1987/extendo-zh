@@ -865,10 +865,10 @@ private fun SettingsScreen(settings: AppSettings, onBack: () -> Unit) {
                     Text("作者：Md Hafijur Rahman", style = MaterialTheme.typography.titleSmall)
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        "github.com/Hafij-BGE",
+                        "github.com/hanlin1987/extendo-zh",
                         color = MaterialTheme.colorScheme.primary,
                         modifier = Modifier.clickable {
-                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/Hafij-BGE")))
+                            context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://github.com/hanlin1987/extendo-zh")))
                         },
                     )
                 }

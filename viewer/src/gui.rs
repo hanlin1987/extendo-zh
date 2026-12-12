@@ -9,6 +9,11 @@ struct SettingsStore {
     scale: f32,
     clipboard_sync: bool,
     show_stats: bool,
+    /// 指针由本机绘制（`FLAG_CURSOR_CHANNEL`）。关掉时主机把指针烤进
+    /// 视频帧，延迟最低；打开后客户端自己画，才能表达"指针在隔壁屏"。
+    /// 老设置文件没有这个键，`serde(default)` 让它们继续能读。
+    #[serde(default)]
+    local_pointer: bool,
     auto_reconnect: bool,
     capture_system_keys: bool,
 }
@@ -485,6 +490,11 @@ pub struct App {
     /// 功能开关。
     clipboard_sync: bool,
     show_stats: bool,
+    /// 指针由本机绘制（设置项，下一次连接生效）。
+    local_pointer: bool,
+    /// 这一路会话实际用的是指针通道（`local_pointer` 或 `SMON_CURSOR=channel`）。
+    /// 只有它为真时才在画面上画本机指针；主机烤进帧时再画就是双箭头。
+    pointer_channel: bool,
     auto_reconnect: bool,
     capture_system_keys: bool,
     /// 键鼠转发（v0.6.1）：指针位置、三个键、滚轮、键盘。
@@ -540,6 +550,8 @@ impl App {
             scale: saved.scale,
             clipboard_sync: saved.clipboard_sync,
             show_stats: saved.show_stats,
+            local_pointer: saved.local_pointer,
+            pointer_channel: false,
             auto_reconnect: saved.auto_reconnect,
             capture_system_keys: saved.capture_system_keys,
             remote: crate::remote_input::RemoteInput::default(),
@@ -610,6 +622,10 @@ impl App {
         let custom_fps = self.custom_fps;
         let custom_bitrate = self.custom_bitrate;
         let resolution_choice = self.resolution_choice;
+        // 指针画在哪：设置项决定，`SMON_CURSOR=channel` 仍可强制 A/B。
+        let local_pointer = self.local_pointer
+            || std::env::var("SMON_CURSOR").map(|v| v == "channel").unwrap_or(false);
+        self.pointer_channel = local_pointer;
         log::info!(
             "连接 {}:{}，按顺序尝试：{}，请求画面 {}x{}，要的屏 {}，画质档 {}",
             host.address,
@@ -625,7 +641,17 @@ impl App {
             quality
         );
         thread::Builder::new().name("connect".into()).spawn(move || {
-            run_connect(host, size, screen, quality, custom_fps, custom_bitrate, resolution_choice, tx);
+            run_connect(
+                host,
+                size,
+                screen,
+                quality,
+                custom_fps,
+                custom_bitrate,
+                resolution_choice,
+                local_pointer,
+                tx,
+            );
         }).ok();
     }
 
@@ -748,6 +774,7 @@ fn run_connect(
     custom_fps: u32,
     custom_bitrate: u32,
     resolution_choice: u8,
+    local_pointer: bool,
     tx: Sender<ConnectEvent>,
 ) {
     // A host that could not start capturing drops the connection right away;
@@ -756,7 +783,17 @@ fn run_connect(
     const ATTEMPTS: u32 = 3;
     let mut last: Option<anyhow::Error> = None;
     for attempt in 1..=ATTEMPTS {
-        match attempt_connect(&host, size, screen, quality, custom_fps, custom_bitrate, resolution_choice, &tx) {
+        match attempt_connect(
+            &host,
+            size,
+            screen,
+            quality,
+            custom_fps,
+            custom_bitrate,
+            resolution_choice,
+            local_pointer,
+            &tx,
+        ) {
             Ok((session, reached, reached_port, fingerprint, resolved)) => {
                 let _ = tx.send(ConnectEvent::Streaming {
                     session: Box::new(session),
@@ -794,6 +831,7 @@ fn attempt_connect(
     custom_fps: u32,
     custom_bitrate: u32,
     resolution_choice: u8,
+    local_pointer: bool,
     tx: &Sender<ConnectEvent>,
 ) -> anyhow::Result<(Session, String, u16, String, Vec<String>)> {
     // 第一次握手只为拿主机的证书指纹。这一步也是唯一要查 DNS 的地方：
@@ -873,9 +911,9 @@ fn attempt_connect(
             //
             // v0.8.0：主机在指针移动时把采样间隔从 100ms 收到 8ms（见
             // `POINTER_SLICE_MS`），"客户端画 = 慢"的前提已经变了；而且只有这条
-            // 通道能表达"指针在另一块屏的哪一边"。`SMON_CURSOR=channel` 切过去
-            // 做 A/B，默认保持不变，免得推翻上一轮刚验过的真实光标位图。
-            flags: if std::env::var("SMON_CURSOR").map(|v| v == "channel").unwrap_or(false) {
+            // 通道能表达"指针在另一块屏的哪一边"。设置页的「指针由本机绘制」
+            // 就是这一位；`SMON_CURSOR=channel` 仍可强制 A/B。
+            flags: if local_pointer {
                 FLAG_CURSOR_CHANNEL
             } else {
                 FLAG_CURSOR_OVERLAY
@@ -1132,6 +1170,7 @@ impl App {
                     scale: self.scale,
                     clipboard_sync: self.clipboard_sync,
                     show_stats: self.show_stats,
+                    local_pointer: self.local_pointer,
                     auto_reconnect: self.auto_reconnect,
                     capture_system_keys: self.capture_system_keys,
                 }.save();
@@ -1859,7 +1898,17 @@ impl App {
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                                 ui.set_width(ui.available_width());
                                 toggle_row(ui, "同步剪贴板", "在一台设备上复制，在另一台上粘贴", &mut self.clipboard_sync);
-                                toggle_row(ui, "性能悬浮窗", "显示帧率和带宽", &mut self.show_stats);
+                                toggle_row(ui, "性能悬浮窗", "显示主机帧率、码率和本机上屏帧数", &mut self.show_stats);
+                                toggle_row(
+                                    ui,
+                                    "指针由本机绘制",
+                                    if self.local_pointer {
+                                        "当前：本机绘制，跨屏时箭头会贴边提示"
+                                    } else {
+                                        "当前：主机画进画面，延迟更低"
+                                    },
+                                    &mut self.local_pointer,
+                                );
                                 toggle_row(ui, "自动重连", "连接中断时自动重试", &mut self.auto_reconnect);
                                 toggle_row(ui, "捕获系统键盘快捷键", "Alt+Tab / Win 键转发给主机；关闭时放行给 Windows", &mut self.capture_system_keys);
                                 ui.add_space(8.0);
@@ -2074,9 +2123,56 @@ impl App {
             // 失焦收手这些都在里面处理。
             self.remote.pump(ctx, &video_resp, image_rect, &session, self.capture_system_keys);
 
-            // 方向 A（v0.7.3）：主机画指针（烤进视频帧），客户端不再本地绘制。
-            // 主机 DXGI 会自动把 Windows 光标合成到桌面图像里，编码器烤进帧，
-            // 客户端只负责解码显示。指针延迟 = 网络往返（~5ms）。
+            // —— 性能悬浮窗（v0.8.0：开关以前只落盘，从来没有画过）——
+            // 主机自己报的帧率/码率是唯一可信的"发出去了多少"；上屏帧数用
+            // 本机计数，两者差额大说明解码跟不上，正好和 `MSG_TUNE` 的判据对上。
+            if self.show_stats {
+                let fps = session.host_fps.load(Ordering::Relaxed);
+                let kbps = session.host_kbps.load(Ordering::Relaxed);
+                let shown = session.shown.load(Ordering::Relaxed);
+                let decoded = session.decoded.load(Ordering::Relaxed);
+                let pointer = if self.pointer_channel { "本机绘制" } else { "主机绘制" };
+                let text = if fps == 0 {
+                    format!("等待主机统计…   上屏 {shown}   指针{pointer}")
+                } else {
+                    format!(
+                        "{fps} fps   {:.1} Mbit/s   上屏 {shown} / 解码 {decoded}   指针{pointer}",
+                        kbps as f32 / 1000.0
+                    )
+                };
+                egui::Area::new(egui::Id::new("viewer_stats"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(image_rect.left_top() + egui::vec2(12.0, 10.0))
+                    .interactable(false)
+                    .show(ctx, |ui| {
+                        egui::Frame::default()
+                            .fill(Color32::from_black_alpha(150))
+                            .corner_radius(6.0)
+                            .inner_margin(egui::Margin::symmetric(8, 4))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    egui::RichText::new(text)
+                                        .monospace()
+                                        .size(12.0)
+                                        .color(Color32::WHITE),
+                                );
+                            });
+                    });
+            }
+
+            // —— 本机绘制指针（`FLAG_CURSOR_CHANNEL`）——
+            // 默认仍是主机烤进画面（v0.7.3 的方向 A），这条只在设置里打开
+            // 「指针由本机绘制」或 `SMON_CURSOR=channel` 时才跑；否则会画成
+            // 双箭头。画在 Foreground 层，不吃 UI 布局，也不挡输入。
+            if self.pointer_channel {
+                if let Some(cursor) = session.cursor.lock().ok().and_then(|c| c.clone()) {
+                    let painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Foreground,
+                        egui::Id::new("extendo_cursor"),
+                    ));
+                    self.cursor_renderer.draw(ctx, &painter, image_rect, &cursor);
+                }
+            }
 
             if !got_frame {
                 egui::Area::new(egui::Id::new("waiting_first_frame"))

@@ -1605,7 +1605,10 @@ impl App {
                 ui.label(RichText::new("开发者：Md. Hafijur Rahman").color(p.muted));
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("GitHub：").color(p.muted));
-                    ui.hyperlink("https://github.com/Hafij-BGE/Second-monitor");
+                    ui.hyperlink_to(
+                        "hanlin1987/extendo-zh",
+                        "https://github.com/hanlin1987/extendo-zh",
+                    );
                 });
                 ui.label(RichText::new("许可证：MIT").color(p.muted));
                 ui.label(

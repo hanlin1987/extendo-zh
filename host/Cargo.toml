@@ -5,7 +5,7 @@ edition = "2021"
 description = "Extendo: use an Android tablet as a second monitor over USB or WiFi"
 license = "MIT"
 authors = ["Md Hafijur Rahman <mdhafijur.rahman@ogr.deu.edu.tr>"]
-repository = "https://github.com/Hafij-BGE/Second-monitor"
+repository = "https://github.com/hanlin1987/extendo-zh"
 
 [dependencies]
 anyhow = "1"
