@@ -1984,14 +1984,22 @@ class StreamClient(
             val h = input.readUnsignedShort()
             val hotX = input.readUnsignedShort()
             val hotY = input.readUnsignedShort()
-            val pixels = ByteArray(w * h * 4)
-            input.readFully(pixels)
-            consumed += 8 + pixels.size
-            if (w > 0 && h > 0) {
+            val bytes = 8 + w * h * 4
+            // 尺寸上限：光标位图不可能超过 512×512。不设限的话，一个坏包就
+            // 能让 `ByteArray(w * h * 4)` 直接申请上 GB 内存然后 OOM —— 这是
+            // 唯一一处"对端说多大就分配多大"的地方（v0.8.1）。
+            if (w in 1..512 && h in 1..512 && consumed + bytes <= length) {
+                val pixels = ByteArray(w * h * 4)
+                input.readFully(pixels)
+                consumed += bytes
                 // Host sends premultiplied RGBA, which is ARGB_8888's memory layout.
                 val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                 bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(pixels))
                 image = CursorImage(bitmap, hotX, hotY)
+            } else {
+                android.util.Log.w(TAG, "丢弃异常的指针位图 ${w}x$h（报文 $length 字节）")
+                input.skipFully((length - consumed).coerceAtLeast(0))
+                return
             }
         }
         // The shape id is the last byte, so a viewer that does not know the
@@ -2007,7 +2015,7 @@ class StreamClient(
             away = input.readUnsignedByte()
             consumed += 1
         }
-        input.skipFully(length - consumed)
+        input.skipFully((length - consumed).coerceAtLeast(0))
         listener.onCursor(
             flags and Protocol.CURSOR_FLAG_VISIBLE != 0,
             flags and Protocol.CURSOR_FLAG_DRAGGING != 0,

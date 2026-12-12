@@ -74,6 +74,13 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
     private var lastOrientation = 0
     /** Screen size the current session was asked for, to spot a real turn. */
     private var connectedSize = 0 to 0
+    /**
+     * 这一路会话是不是「本机绘制指针」。
+     *
+     * 必须记握手时用的值，不能每帧读 `settings.localPointer`：中途改设置
+     * 会让画面和标志对不上（整场没有指针，或者双箭头）。
+     */
+    private var pointerChannel = false
     /** Only the newest scheduled reconnect may run; older ones are dropped. */
     private var reconnectToken = 0
     private var cursorImage: CursorImage? = null
@@ -330,6 +337,8 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
             // escalates down and reports back within the session if needed.
             decoderVariant = VideoDecoder.VARIANT_LOW_LATENCY,
         )
+        // 这一路的指针画法就此定下，之后改设置只影响下一次连接。
+        pointerChannel = request.localPointer
         if (state.phase.value != Phase.RECONNECTING) state.phase.value = Phase.CONNECTING
         client = StreamClient(
             host(), intent.getIntExtra(EXTRA_PORT, Protocol.DEFAULT_PORT),
@@ -555,7 +564,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
         //     读循环靠它对齐流。
         //   * 本机模式——主机完全不烘焙，位置与真实光标位图都从这条通道来，
         //     这里就得把它画出来，否则整场都没有指针。
-        if (!settings.localPointer) {
+        if (!pointerChannel) {
             cursorView.visibility = View.GONE
             return
         }

@@ -66,6 +66,9 @@ pub struct CursorRenderer {
     tris: HashMap<(u8, usize), Vec<[u32; 3]>>,
     /// 主机发来的位图（自定义主题光标）缓存，键是指纹。
     bitmap: Option<(u64, egui::TextureHandle)>,
+    /// 最近一条带位图的指针形状。主机只在形状变化时随报文发一次位图，
+    /// 后续报文里 `image` 都是 `None`，要沿用它才不会退化成标准箭头。
+    last_image: Option<crate::protocol::CursorImage>,
     /// 上一次打日志用的画面矩形。窗口缩放、切全屏后会变，变了才记一行，
     /// 免得每帧刷屏。排查「指针偏了」时这行是唯一的量化依据。
     last_rect: Option<Rect>,
@@ -76,6 +79,7 @@ impl Default for CursorRenderer {
         Self {
             tris: HashMap::new(),
             bitmap: None,
+            last_image: None,
             last_rect: None,
         }
     }
@@ -114,13 +118,26 @@ impl CursorRenderer {
         rect: Rect,
         cursor: &CursorUpdate,
     ) {
-        if !cursor.visible || cursor.dragging || rect.width() < 4.0 {
+        if !cursor.visible || rect.width() < 4.0 {
+            return;
+        }
+        // 主机正在拖/缩放窗口时 DWM 已经把真光标合成进画面，再画一支就是双
+        // 箭头（安卓端 0.3.31 踩过同一个坑）。但指针跑到隔壁屏时画面里根本
+        // 没有光标 —— 那正是最需要提示的一刻，所以这种情况照画（v0.8.1）。
+        if cursor.dragging && cursor.away == 0 {
             return;
         }
         // 尺寸跟屏幕走，不跟画面分辨率走：1440p 的副屏缩到窗口里显示时，
         // 指针该和本机鼠标差不多大，而不是跟着缩放变小。
         let size = (rect.height() / 34.0).clamp(16.0, 64.0);
-        let hot = self.hotspot(cursor, size);
+        // 位图只在形状变化时随报文发一次，后面的报文都是 `None`。以前这里
+        // 直接整条覆盖，于是自定义主题光标在第二次移动时变回标准箭头，而且
+        // 热点退回方框中心，偏出小半个指针身位（v0.8.1）。
+        if let Some(image) = &cursor.image {
+            self.last_image = Some(image.clone());
+        }
+        let image = cursor.image.clone().or_else(|| self.last_image.clone());
+        let hot = self.hotspot(cursor, size, image.as_ref());
         let at = map_pointer(rect, cursor.x, cursor.y);
         let origin = at - hot.to_vec2();
 
@@ -143,7 +160,7 @@ impl CursorRenderer {
                 return;
             }
         }
-        if let Some(image) = &cursor.image {
+        if let Some(image) = image.as_ref() {
             if self.draw_bitmap(ctx, painter, origin, size, image) {
                 self.draw_edge_marker(painter, rect, cursor, size);
                 return;
@@ -196,9 +213,14 @@ impl CursorRenderer {
     }
 
     /// 指针热点（像素）。热点是箭头的尖、I 形的中心、手形的食指尖。
-    fn hotspot(&self, cursor: &CursorUpdate, size: f32) -> Pos2 {
+    fn hotspot(
+        &self,
+        cursor: &CursorUpdate,
+        size: f32,
+        image: Option<&crate::protocol::CursorImage>,
+    ) -> Pos2 {
         if cursor.shape == 0 {
-            if let Some(image) = &cursor.image {
+            if let Some(image) = image {
                 // 位图按高度缩放到 size，热点要按同一比例缩放。
                 let k = if image.height == 0 {
                     1.0
@@ -360,7 +382,9 @@ fn circle(center: Pos2, radius: f32) -> Vec<Pos2> {
 /// 热点的单位坐标，必须和 `prims` 里那套几何一致。
 fn hotspot_units(shape: u8) -> Pos2 {
     match shape {
-        1 => Pos2::new(3.0, 2.0),    // 箭头：尖端
+        // 主机没给形状编号（0）时画的是兜底箭头，热点必须跟着箭头的尖，
+        // 否则整支箭头会以中心对齐，偏出小半个身位（v0.8.1）。
+        0 | 1 => Pos2::new(3.0, 2.0), // 箭头：尖端
         2 => Pos2::new(16.0, 16.0),  // I 形：中心
         12 => Pos2::new(12.0, 9.5),  // 手形：食指指尖（与 hand() 的第一指顶点一致）
         13 | 14 => Pos2::new(3.0, 2.0), // 后台运行 / 帮助：箭头尖

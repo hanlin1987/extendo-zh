@@ -1958,7 +1958,7 @@ fn send_cursor_updates(rx: mpsc::Receiver<CursorUpdate>, out: Out, closed: Arc<A
     let mut pending: Option<CursorUpdate> = None;
     // 上一条真正发出去的状态：位置 + (可见, 拖动, 形状)。
     let mut sent_spot: Option<(f32, f32)> = None;
-    let mut sent_state: Option<(bool, bool, Option<backend::CursorShape>)> = None;
+    let mut sent_state: Option<(bool, bool, Option<backend::CursorShape>, u8)> = None;
     let mut sent_at: Option<Instant> = None;
     while !closed.load(Ordering::Relaxed) {
         // 有位置更新在等，就只等到"距上一条够 8 毫秒"；否则慢等 50 毫秒。
@@ -1982,8 +1982,10 @@ fn send_cursor_updates(rx: mpsc::Receiver<CursorUpdate>, out: Out, closed: Arc<A
         let Some(update) = pending.as_ref() else {
             continue;
         };
-        // 形状/可见性/拖动变了立刻发；只有位置变才受间隔限制。
-        let state = (update.visible, update.dragging, update.shape);
+        // 形状/可见性/拖动/跨屏方向变了立刻发；只有位置变才受间隔限制。
+        // `away` 必须算进去：它不跟着位置变的时候（比如指针贴着边不动，
+        // 但主机换了前台窗口把形状改成"隐藏"）以前会被去重吞掉一条。
+        let state = (update.visible, update.dragging, update.shape, update.away);
         let spot = (update.x, update.y);
         let has_image = update.image.is_some();
         let must_send = has_image || sent_state != Some(state);

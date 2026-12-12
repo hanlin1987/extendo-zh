@@ -1,5 +1,10 @@
 /// 设置持久化：看哪块屏、画质档位等，关掉再开还在。
-#[derive(serde::Serialize, serde::Deserialize, Default)]
+///
+/// 整个结构体加 `serde(default)`：老版本写下的文件里没有新加的键，缺哪个就用
+/// 默认值补哪个。以前只有 `local_pointer` 单独标了 `default`，其余字段一旦
+/// 缺失，`from_str` 会整份失败再 `unwrap_or_default()`，把用户设置全清空。
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(default)]
 struct SettingsStore {
     wanted_screen: u8,
     quality: u8,
@@ -11,11 +16,30 @@ struct SettingsStore {
     show_stats: bool,
     /// 指针由本机绘制（`FLAG_CURSOR_CHANNEL`）。关掉时主机把指针烤进
     /// 视频帧，延迟最低；打开后客户端自己画，才能表达"指针在隔壁屏"。
-    /// 老设置文件没有这个键，`serde(default)` 让它们继续能读。
-    #[serde(default)]
     local_pointer: bool,
     auto_reconnect: bool,
+    /// 把 Alt+Tab / Win 这类系统组合键也发给主机（并由 `keyhook` 在本地吞掉）。
     capture_system_keys: bool,
+}
+
+impl Default for SettingsStore {
+    fn default() -> Self {
+        Self {
+            wanted_screen: 0,
+            quality: 0,
+            custom_fps: 0,
+            custom_bitrate: 0,
+            resolution_choice: 0,
+            scale: 0.0,
+            clipboard_sync: false,
+            show_stats: false,
+            local_pointer: false,
+            auto_reconnect: false,
+            // 默认开：关掉的话全新安装的用户连 Ctrl+C 都到不了主机
+            // （旧注释写的就是这个意思，但默认值一直是 false，v0.8.1 修正）。
+            capture_system_keys: true,
+        }
+    }
 }
 
 impl SettingsStore {
@@ -944,6 +968,9 @@ impl eframe::App for App {
         if !self.hidden {
             return;
         }
+        // 收进托盘时一定要放开键盘钩子：否则整个系统的 Alt+Tab / Win 都被
+        // 我们吞掉，而画面已经看不见了。
+        crate::keyhook::set_active(false);
         if let Phase::Streaming { session, .. } = &self.phase {
             while session.frames.try_recv().is_ok() {}
         }
@@ -969,6 +996,13 @@ impl eframe::App for App {
         }
         // 托盘线程靠这个 ctx 叫窗口回来（每帧一次，第一次之后就写不进去了）。
         crate::tray::attach(&ctx);
+        // 系统快捷键拦截只在「串流中 + 窗口有焦点 + 开关打开」时生效。
+        // 其它时候钩子直接放行，不接管本地键盘。
+        crate::keyhook::set_active(
+            matches!(self.phase, Phase::Streaming { .. })
+                && self.capture_system_keys
+                && ctx.input(|i| i.focused),
+        );
         // 「关闭」= 收进托盘（v0.4.7）。副屏是常驻的，点叉往往只是先收起来，
         // 不该顺手把串流也结束掉；想真退出走托盘图标的右键菜单。
         if ctx.input(|i| i.viewport().close_requested()) && !crate::tray::quitting() {
@@ -1897,20 +1931,50 @@ impl App {
                         section_card(ui, "⚙", "功能", "连接时生效。", |ui| {
                             ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                                 ui.set_width(ui.available_width());
-                                toggle_row(ui, "同步剪贴板", "在一台设备上复制，在另一台上粘贴", &mut self.clipboard_sync);
+                                // PC 端还没接剪贴板通道（hello 里不带 FLAG_CLIPBOARD，
+                                // 也没有处理 MSG_CLIPBOARD），开关摆在这里只会骗人：
+                                // 显示成灰的，说明只有安卓端支持。
+                                ui.add_enabled_ui(false, |ui| {
+                                    toggle_row(
+                                        ui,
+                                        "同步剪贴板（仅安卓端）",
+                                        "PC 端尚未接入，打开也不生效",
+                                        &mut self.clipboard_sync,
+                                    );
+                                });
                                 toggle_row(ui, "性能悬浮窗", "显示主机帧率、码率和本机上屏帧数", &mut self.show_stats);
                                 toggle_row(
                                     ui,
                                     "指针由本机绘制",
-                                    if self.local_pointer {
-                                        "当前：本机绘制，跨屏时箭头会贴边提示"
-                                    } else {
-                                        "当前：主机画进画面，延迟更低"
+                                    // 说"当前"就得是本路会话真实协商的结果：
+                                    // `SMON_CURSOR=channel` 覆盖设置时，以前这里
+                                    // 和画面顶部的统计条会互相矛盾。
+                                    &{
+                                        let current = if self.pointer_channel {
+                                            "本机绘制，跨屏时箭头会贴边提示"
+                                        } else {
+                                            "主机画进画面，延迟更低"
+                                        };
+                                        if self.local_pointer == self.pointer_channel {
+                                            format!("当前：{current}")
+                                        } else {
+                                            let next = if self.local_pointer {
+                                                "本机绘制"
+                                            } else {
+                                                "主机画进画面"
+                                            };
+                                            format!("当前：{current}；重新连接后改为{next}")
+                                        }
                                     },
                                     &mut self.local_pointer,
                                 );
                                 toggle_row(ui, "自动重连", "连接中断时自动重试", &mut self.auto_reconnect);
-                                toggle_row(ui, "捕获系统键盘快捷键", "Alt+Tab / Win 键转发给主机；关闭时放行给 Windows", &mut self.capture_system_keys);
+                                toggle_row(
+                                    ui,
+                                    "捕获系统键盘快捷键",
+                                    "Alt+Tab / Win 键只发给主机，本机不再响应；关闭时两边各响应一次",
+                                    &mut self.capture_system_keys,
+                                );
                                 ui.add_space(8.0);
                                 ui.label(egui::RichText::new("看哪块屏").strong().size(14.0));
                                 ui.add_space(4.0);

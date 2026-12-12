@@ -10,6 +10,7 @@ mod gui;
 mod headless;
 mod hosts;
 mod hwdec;
+mod keyhook;
 mod net;
 mod protocol;
 mod remote_input;
