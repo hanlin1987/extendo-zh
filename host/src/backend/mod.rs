@@ -218,6 +218,15 @@ pub struct CaptureRequest {
     pub fps: u32,
     /// Use the animated test pattern instead of the real screen.
     pub test_pattern: bool,
+    /// The session's "keep capturing" switch, owned by the server.
+    ///
+    /// Whoever takes this screen over - and the app on quit - clears it, and
+    /// the capture thread lets go of the monitor as soon as it can. Without it
+    /// a replacement viewer waits for the old thread to finish whatever it was
+    /// doing, and `DuplicateOutput` allows one duplication per monitor: while
+    /// the old one is inside encoder setup that is tens of seconds of
+    /// "the screen is held by another app" (v0.8.8).
+    pub stop: Option<Arc<AtomicBool>>,
 }
 
 /// Pointer state for viewers that draw the cursor themselves, so moving the

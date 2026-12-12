@@ -456,6 +456,12 @@ pub struct Shared {
     /// viewer was still holding - session threads are detached, so the process
     /// takes them down without running their teardown (v0.8.7).
     pub input_sinks: Mutex<Vec<std::sync::Weak<Mutex<Box<dyn crate::backend::InputSink>>>>>,
+    /// Each live session's "keep capturing" switch. Taking a screen over clears
+    /// the loser's switch first, so its capture lets go of the monitor at once
+    /// instead of the winner waiting for the old thread to finish what it was
+    /// doing - which is tens of seconds when that is encoder setup, because
+    /// `DuplicateOutput` only allows one duplication per monitor (v0.8.8).
+    pub session_capture: Mutex<Vec<(u64, std::sync::Arc<std::sync::atomic::AtomicBool>)>>,
     repaint: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
@@ -500,6 +506,30 @@ impl Shared {
             sink.lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .release_all();
+        }
+    }
+
+    /// Registers a session's capture switch, before capture even starts: a
+    /// viewer that is turned away while still waiting for the monitor (the
+    /// takeover case) has to be stoppable too, or it grabs the screen the
+    /// moment the previous session lets go.
+    pub fn register_capture(&self, session: u64, running: &std::sync::Arc<std::sync::atomic::AtomicBool>) {
+        let mut all = self.session_capture.lock().unwrap();
+        all.retain(|(id, _)| *id != session);
+        all.push((session, running.clone()));
+    }
+
+    pub fn forget_capture(&self, session: u64) {
+        self.session_capture.lock().unwrap().retain(|(id, _)| *id != session);
+    }
+
+    /// Stops a session's capture: the thread drops the duplication (and with it
+    /// the screen) within one wait slice.
+    pub fn halt_capture(&self, session: u64) {
+        for (id, running) in self.session_capture.lock().unwrap().iter() {
+            if *id == session {
+                running.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -595,5 +625,45 @@ impl Shared {
         log.push_back(line);
         drop(log);
         self.changed();
+    }
+}
+
+#[cfg(test)]
+mod capture_switch_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    /// 接管别的会话时，先按掉它的采集开关；它就会在一个等待片内放开屏幕，
+    /// 新会话不用干等一个可能正卡在编码器建立里的线程（v0.8.8）。
+    #[test]
+    fn taking_a_screen_over_stops_the_old_capture() {
+        let shared = Shared::new(Settings::default());
+        let old = Arc::new(AtomicBool::new(true));
+        let new = Arc::new(AtomicBool::new(true));
+        shared.register_capture(7, &old);
+        shared.register_capture(8, &new);
+
+        shared.halt_capture(7);
+        assert!(!old.load(Ordering::Relaxed), "被顶掉的会话应当放开屏幕");
+        assert!(new.load(Ordering::Relaxed), "别的会话不该被牵连");
+
+        // 会话收尾后条目要消失，不然这张表会随着连接数一直长。
+        shared.forget_capture(7);
+        assert!(shared.session_capture.lock().unwrap().iter().all(|(id, _)| *id != 7));
+    }
+
+    /// 同一个会话重新登记（重连）只留一条，旧的开关不该继续被按。
+    #[test]
+    fn a_session_registers_its_switch_once() {
+        let shared = Shared::new(Settings::default());
+        let first = Arc::new(AtomicBool::new(true));
+        let second = Arc::new(AtomicBool::new(true));
+        shared.register_capture(3, &first);
+        shared.register_capture(3, &second);
+
+        assert_eq!(shared.session_capture.lock().unwrap().len(), 1);
+        shared.halt_capture(3);
+        assert!(!second.load(Ordering::Relaxed));
+        assert!(first.load(Ordering::Relaxed), "旧开关不该再被碰");
     }
 }

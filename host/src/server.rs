@@ -390,6 +390,11 @@ fn screen_infos(shared: &Shared, screens: &[ScreenDesc], assigned: u8) -> Vec<pr
 /// user prompt: alive or dead, the old connection goes.
 fn kick_session(shared: &Shared, old: u64) {
     log::info!("kicking session {old} to hand its screen to a new viewer");
+    // Let go of the monitor first: `DuplicateOutput` allows one duplication per
+    // screen, and the session we are replacing may be minutes into encoder
+    // setup with the duplication still in hand. Closing its socket does not
+    // stop the capture thread, this does (v0.8.8).
+    shared.halt_capture(old);
     let _ = shared.command_to(Some(old), SessionCommand::Takeover);
 
     // Give the old session a moment to send BYE and unwind cleanly.
@@ -427,6 +432,7 @@ fn kick_session(shared: &Shared, old: u64) {
     // Last resort for a session stuck outside its read loop.
     shared.sessions.lock().unwrap().remove(&old);
     shared.session_streams.lock().unwrap().remove(&old);
+    shared.forget_capture(old);
     shared.release_session_screens(old);
     shared.update_status(|s| s.viewers.retain(|v| v.id != old));
 }
@@ -458,6 +464,7 @@ fn refuse(
 fn end_session(shared: &Shared, session: u64) {
     shared.sessions.lock().unwrap().remove(&session);
     shared.session_streams.lock().unwrap().remove(&session);
+    shared.forget_capture(session);
     // A kicked session can finish after its replacement has already started.
     // Only the owner of the UDP sink may clear it.
     {
@@ -621,6 +628,11 @@ fn serve(
         .lock()
         .unwrap()
         .insert(session, stream.try_clone()?);
+    // 采集开关（v0.8.8）。现在登记，早于挑屏和采集建立：被别的观众端顶掉的
+    // 会话常常正卡在「等这块屏幕」的重试里，那时它手里还没有 Capture 对象，
+    // 只能靠这个开关叫停，否则它会一直在后台抢屏。
+    let capture_running = Arc::new(AtomicBool::new(true));
+    shared.register_capture(session, &capture_running);
     stream.set_nodelay(true)?;
     if let Err(e) = socket2::SockRef::from(&stream).set_send_buffer_size(SEND_BUFFER) {
         log::debug!("can't limit the send buffer: {e}");
@@ -788,6 +800,7 @@ fn serve(
         manage_virtual_display: settings.manage_virtual_display,
         fps,
         test_pattern: settings.test_capture,
+        stop: Some(capture_running.clone()),
     };
     // A 1080p60 desktop needs several Mbit/s before it stops looking blocky.
     // Roughly 0.083 bit per pixel is where text stops smearing; that is what

@@ -19,7 +19,10 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
     log::info!("synthetic test capture: {w}x{h} @ {fps}fps");
 
     let slot = Arc::new(FrameSlot::default());
-    let running = Arc::new(AtomicBool::new(true));
+    let running = req
+        .stop
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
     let gen_slot = slot.clone();
     let gen_run = running.clone();
     let frame_ms = Duration::from_millis((1000.0 / fps as f64).round() as u64);

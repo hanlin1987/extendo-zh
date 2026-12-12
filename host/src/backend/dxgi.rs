@@ -343,6 +343,7 @@ pub fn diag() -> Result<Vec<String>> {    use windows::Win32::Graphics::Gdi::{En
             None,
             false,
             Arc::new(AtomicBool::new(false)),
+            false,
         ) {
             Ok(d) => {
                 let desc = unsafe { d.dup.GetDesc() };
@@ -615,7 +616,12 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
 
     let slot = Arc::new(FrameSlot::default());
     let rect = Arc::new(Mutex::new(target.rect));
-    let running = Arc::new(AtomicBool::new(true));
+    // 会话自己的「还在采集吗」开关（v0.8.8）。接管方按掉它，采集线程立刻
+    // 放开屏幕，新会话不用等旧线程收尾——旧线程可能正卡在编码器建立里。
+    let running = req
+        .stop
+        .clone()
+        .unwrap_or_else(|| Arc::new(AtomicBool::new(true)));
     // Viewer-driven "stop baking the pointer" switch (touch mode). Default is
     // false: the arrow is drawn into the frames, exactly as before.
     let cursor_hidden = Arc::new(AtomicBool::new(false));
@@ -663,6 +669,9 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
                     manage_virtual_display: false,
                     fps: 0,
                     test_pattern: false,
+                    // The real switch is `running`, cloned from the session's
+                    // request; this lookup-only request must not own one.
+                    stop: None,
                 };
                 // Same monitor as chosen above, looked up again by name.
                 let target = match find_output(&device) {
@@ -689,16 +698,17 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
                         None,
                         gpu_frames,
                         need_pixels.clone(),
+                        false,
                     ) {
                         Ok(d) => break d,
                         Err(e) => {
                             attempts += 1;
                             if attempts % 10 == 1 {
                                 log::warn!(
-                                    "screen capture is held by another app ({attempts} attempts so far); keep retrying every 1.5s until it is released: {e}"
+                                    "screen capture is held by another app ({attempts} attempts so far); keep retrying until it is released: {e}"
                                 );
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(1500));
+                            std::thread::sleep(dup_retry_pause(attempts));
                         }
                     }
                 };
@@ -800,6 +810,21 @@ struct Duplicator {
     /// captured frames is turned by this much, so anything drawn into the
     /// frame (the pointer arrow) has to be turned the same way.
     rotation: u32,
+    /// The encoder's device was refused for this monitor, so this capture runs
+    /// on a device of its own and frames carry pixels instead of textures.
+    device_rejected: bool,
+    /// Whether this duplication has handed out a frame at all yet. The first
+    /// one is taken even when the desktop has not changed: without it a static
+    /// desktop leaves the viewer at a spinner until something happens to move
+    /// (v0.8.8).
+    delivered: bool,
+    /// Whether the last frame handed out carried pixels. When it did not and
+    /// the encoder now wants them, the same picture is read back and handed
+    /// over again instead of waiting for the desktop to change.
+    last_had_pixels: bool,
+    /// When that re-hand is allowed again - a few hundred milliseconds apart,
+    /// not once per idle slice.
+    last_pixel_resend: Option<Instant>,
     /// Set when the viewer draws the pointer itself: the position goes out as
     /// a [`CursorUpdate`] instead of being drawn into the picture.
     cursor_tx: Option<mpsc::Sender<CursorUpdate>>,
@@ -896,6 +921,22 @@ const CURSOR_HIDE_GRACE: Duration = Duration::from_millis(200);
 /// back on its own.
 const CURSOR_HEARTBEAT: Duration = Duration::from_millis(1000);
 
+/// How long to wait before asking for the monitor again.
+///
+/// `DuplicateOutput` allows one duplication per monitor, so a viewer that
+/// takes over from another one has to wait for the old capture to let go -
+/// which it now does within a slice. A quarter of a second for the first
+/// couple of seconds keeps that hand-over off the user's clock; after that the
+/// holder is some other app (a game streamer, a remote desktop) and there is
+/// no hurry.
+fn dup_retry_pause(attempts: u32) -> Duration {
+    if attempts <= 8 {
+        Duration::from_millis(250)
+    } else {
+        Duration::from_millis(1500)
+    }
+}
+
 impl Duplicator {
     fn new(
         target: &OutputInfo,
@@ -905,6 +946,9 @@ impl Duplicator {
         gpu: Option<Arc<GpuDevice>>,
         gpu_frames: bool,
         need_pixels: Arc<AtomicBool>,
+        // This capture already found out that the encoder's device cannot
+        // duplicate this monitor; don't ask it again (see below).
+        device_rejected: bool,
     ) -> Result<Self> {
         unsafe {
             let create_device = || -> Result<(ID3D11Device, ID3D11DeviceContext)> {
@@ -928,26 +972,33 @@ impl Duplicator {
                 ))
             };
             let (mut gpu_device, reused) = match gpu {
-                Some(g) => (g, true),
-                None => {
+                Some(g) if !device_rejected => (g, true),
+                _ => {
                     let (device, context) = create_device()?;
                     (Arc::new(GpuDevice { device, context }), false)
                 }
             };
+            let mut rejected = device_rejected;
             let mut duplicated = target.output.DuplicateOutput(&gpu_device.device);
             // A reused device was made for the monitor this session started on.
             // If the layout moved the screen to another adapter, duplication is
             // refused; a private device still works, and `need_pixels` keeps the
             // stream correct at the cost of the texture handover.
+            //
+            // The refusal is permanent for the session: asking again on every
+            // rebuild (a lock screen or a UAC prompt rebuilds duplication every
+            // couple of seconds) logged the same warning forever and built a
+            // second device each time (v0.8.8).
             if duplicated.is_err() && reused {
                 let why = match &duplicated {
                     Err(e) => format!("{e}"),
                     Ok(_) => String::new(),
                 };
                 log::warn!(
-                    "duplicating {} with the shared GPU device failed ({why}); using a private device",
+                    "duplicating {} with the encoder's device failed ({why}); capture keeps a device of its own for the rest of the session",
                     target.name
                 );
+                rejected = true;
                 let (device, context) = create_device()?;
                 gpu_device = Arc::new(GpuDevice { device, context });
                 duplicated = target.output.DuplicateOutput(&gpu_device.device);
@@ -1006,6 +1057,22 @@ impl Duplicator {
                 );
                 gpu_frames = false;
             }
+            if gpu_frames && rejected {
+                // The encoder is on another device than this capture, so a
+                // texture cannot be handed over at all: the frames travel
+                // through system memory instead. Said once, here - not once
+                // per rebuild.
+                log::info!(
+                    "GPU texture handover off: {} refused the encoder's device, so the picture goes through system memory",
+                    target.name
+                );
+                gpu_frames = false;
+            }
+            if !gpu_frames {
+                // No texture to hand over means the encoder must get pixels,
+                // or every frame arrives empty and the stream stays black.
+                need_pixels.store(true, Ordering::Relaxed);
+            }
             Ok(Self {
                 name: target.name.clone(),
                 device,
@@ -1013,6 +1080,7 @@ impl Duplicator {
                 gpu_device,
                 gpu_frames,
                 need_pixels,
+                device_rejected: rejected,
                 ring: Vec::new(),
                 ring_idx: 0,
                 output: target.output.clone(),
@@ -1039,6 +1107,9 @@ impl Duplicator {
                 origin: (target.rect.left, target.rect.top),
                 size: (target.width() as i32, target.height() as i32),
                 rotation,
+                delivered: false,
+                last_had_pixels: false,
+                last_pixel_resend: None,
             })
         }
     }
@@ -1106,6 +1177,7 @@ impl Duplicator {
                 Some(self.gpu_device.clone()),
                 self.gpu_frames,
                 self.need_pixels.clone(),
+                self.device_rejected,
             ) {
                 *self = fresh;
                 return Ok(());
@@ -1307,6 +1379,27 @@ impl Duplicator {
                 self.push_cursor(drag, hcursor);
             }
 
+            // The encoder wants pixels (it has to scale, or encode on the CPU)
+            // but the last frame went out as a texture only, and its decision
+            // came after that frame was taken. Waiting for the desktop to
+            // change is what a viewer spends at a spinner: on a parked screen
+            // the next picture can be tens of seconds away. Read the picture
+            // we still hold back out and hand it over again (v0.8.8).
+            if self.gpu_frames
+                && self.need_pixels.load(Ordering::Relaxed)
+                && !self.last_had_pixels
+                && self
+                    .last_pixel_resend
+                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(500))
+            {
+                self.last_pixel_resend = Some(Instant::now());
+                if let Some(mut frame) = self.resend_last_frame()? {
+                    self.composite_pointer(&mut frame, hcursor, channel);
+                    self.last_had_pixels = !frame.bgra.is_empty();
+                    slot.put(frame);
+                }
+            }
+
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
             // The wait doubles as the pointer's sampling period. With the
@@ -1377,11 +1470,18 @@ impl Duplicator {
                 self.last_pointer_frame = Instant::now();
             }
 
+            // The first frame is taken whatever the frame info says. A
+            // duplication that just started still has the desktop in it, but
+            // reports "nothing new" while the screen sits still - and the
+            // viewer cannot be shown anything before the stream has a frame at
+            // all, so it would spin until someone happened to move the mouse
+            // (v0.8.8).
+            let first = !self.delivered;
             let desktop_changed = info.LastPresentTime != 0;
-            let frame = if desktop_changed || pointer_frame_due {
+            let frame = if desktop_changed || pointer_frame_due || first {
                 resource
                     .as_ref()
-                    .map(|r| self.copy_frame(r, desktop_changed))
+                    .map(|r| self.copy_frame(r, desktop_changed || first))
                     .transpose()
             } else {
                 Ok(None)
@@ -1399,46 +1499,82 @@ impl Duplicator {
                         self.rotation
                     );
                 }
+                self.delivered = true;
                 // Duplication hands out the surface in the panel's native
                 // orientation; turn it by `Rotation` so everything after this
                 // (sizing, pointer placement) works in desktop space.
                 frame = rotate_frame(frame, self.rotation);
-                if !channel && self.cursor_overlay && here && !self.cursor_hidden.load(Ordering::Relaxed) {
-                    // The desktop has exactly one pointer, so only the
-                    // monitor it is actually on may draw it. Without this
-                    // check a secondary screen kept a stale arrow in its
-                    // corner while the pointer was busy on another display.
-                    // `self.cursor` is desktop coordinates, the frame is this
-                    // monitor's picture: subtract the monitor origin, the
-                    // same way the rotation is already undone above so both
-                    // live in desktop space.
-                    //
-                    // `cursor_hidden` skips the draw for the viewer's touch
-                    // mode: the pointer still lands under the finger, it
-                    // just isn't baked into the picture.
-                    let (ox, oy) = (self.origin.0, self.origin.1);
-                    let (cx, cy) = (self.cursor.0 - ox, self.cursor.1 - oy);
-                    // A texture frame has no pixels to write into: the pointer
-                    // rides along as a second video-processor stream instead,
-                    // composited by the encoder on the GPU. When the pixels
-                    // happen to be there anyway (CPU fallback), draw them in
-                    // so the two paths cannot disagree.
-                    let sprite = self.pointer_sprite(hcursor);
-                    if let Some(gpu) = frame.gpu.as_mut() {
-                        gpu.cursor = Some(PointerDraw {
-                            x: cx,
-                            y: cy,
-                            sprite: sprite.clone(),
-                        });
-                    }
-                    if frame.gpu.is_none() || !frame.bgra.is_empty() {
-                        draw_cursor(&mut frame, &sprite, cx, cy);
-                    }
-                }
+                self.composite_pointer(&mut frame, hcursor, channel);
+                self.last_had_pixels = !frame.bgra.is_empty();
                 slot.put(frame);
             }
         }
         Ok(())
+    }
+
+    /// Draws this screen's pointer into `frame`, for viewers that have no
+    /// pointer of their own.
+    ///
+    /// The desktop has exactly one pointer, so only the monitor it is actually
+    /// on may draw it. Without this check a secondary screen kept a stale arrow
+    /// in its corner while the pointer was busy on another display.
+    fn composite_pointer(&mut self, frame: &mut Frame, hcursor: HCURSOR, channel: bool) {
+        if channel || !self.cursor_overlay {
+            return;
+        }
+        if !pointer_on(self.cursor, self.origin, self.size) {
+            return;
+        }
+        // A hidden pointer (the viewer's touch mode) changes nothing visible,
+        // so it is never drawn: the pointer still lands under the finger, it
+        // just isn't baked into the picture.
+        if self.cursor_hidden.load(Ordering::Relaxed) {
+            return;
+        }
+        // `self.cursor` is desktop coordinates, the frame is this monitor's
+        // picture: subtract the monitor origin, the same way the rotation is
+        // already undone above so both live in desktop space.
+        let (ox, oy) = (self.origin.0, self.origin.1);
+        let (cx, cy) = (self.cursor.0 - ox, self.cursor.1 - oy);
+        // A texture frame has no pixels to write into: the pointer rides along
+        // as a second video-processor stream instead, composited by the encoder
+        // on the GPU. When the pixels happen to be there anyway (CPU fallback),
+        // draw them in so the two paths cannot disagree.
+        let sprite = self.pointer_sprite(hcursor);
+        if let Some(gpu) = frame.gpu.as_mut() {
+            gpu.cursor = Some(PointerDraw {
+                x: cx,
+                y: cy,
+                sprite: sprite.clone(),
+            });
+        }
+        if frame.gpu.is_none() || !frame.bgra.is_empty() {
+            draw_cursor(frame, &sprite, cx, cy);
+        }
+    }
+
+    /// The picture this capture last handed over, again - this time with its
+    /// pixels. See the `need_pixels` re-hand in [`Self::capture`].
+    fn resend_last_frame(&mut self) -> Result<Option<Frame>> {
+        if !self.gpu_frames || self.ring.is_empty() {
+            return Ok(None);
+        }
+        let i = (self.ring_idx + self.ring.len() - 1) % self.ring.len();
+        let (texture, w, h) = self.ring[i].clone();
+        let bgra = self.read_back(&texture, w, h)?;
+        Ok(Some(Frame {
+            width: w,
+            height: h,
+            bgra,
+            gpu: Some(GpuFrame {
+                texture,
+                device: self.gpu_device.clone(),
+                need_pixels: self.need_pixels.clone(),
+                cursor: None,
+                width: w,
+                height: h,
+            }),
+        }))
     }
 
     fn copy_frame(&mut self, resource: &IDXGIResource, desktop_changed: bool) -> Result<Frame> {
@@ -2962,5 +3098,20 @@ mod tests {
         // 同一个全局坐标对另一块屏仍按它自己的矩形判断，与方向无关。
         assert_eq!(place((2900, 700, true), (2560, 0), (1280, 800)), away::HERE);
         assert_eq!(place((100, 700, true), (2560, 0), (1280, 800)), POINTER_HIDDEN);
+    }
+
+    /// 接管时新会话要尽快拿到屏幕：前两秒每 250 ms 试一次，之后才慢下来。
+    /// 旧会话现在被叫停后一个等待片内就放开 duplication，所以这个间隔直接
+    /// 决定了用户看到多久的转圈。
+    #[test]
+    fn the_first_duplicate_attempts_come_before_a_second() {
+        use super::dup_retry_pause;
+        use std::time::Duration;
+        assert_eq!(dup_retry_pause(1), Duration::from_millis(250));
+        assert_eq!(dup_retry_pause(8), Duration::from_millis(250));
+        // 两秒内总共试了八次，够旧会话收尾了。
+        assert_eq!(dup_retry_pause(9), Duration::from_millis(1500));
+        // 屏幕被别人长期占着时不该每 250 ms 去敲一次。
+        assert_eq!(dup_retry_pause(1000), Duration::from_millis(1500));
     }
 }
