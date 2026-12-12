@@ -21,7 +21,7 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::MatchRule;
 
 use super::{
-    Capture, CaptureRequest, CursorImage, CursorUpdate, Frame, FrameSlot, InputSink, Mode,
+    away, Capture, CaptureRequest, CursorImage, CursorUpdate, Frame, FrameSlot, InputSink, Mode,
 };
 use crate::protocol::{MouseButton, MouseEvent, Touch, TouchAction};
 
@@ -496,6 +496,10 @@ fn read_cursor(buffer: &pw::buffer::Buffer, state: &mut StreamState) -> Option<C
         x: c.position.x as f32 / s.width as f32,
         y: c.position.y as f32 / s.height as f32,
         visible: state.cursor_visible,
+        // PipeWire hands over one monitor's stream and its pointer sits in
+        // that stream's own coordinates, so there is no "next screen" to
+        // report: everything outside the picture is simply not covered here.
+        away: away::HERE,
         dragging: false,
         source_width: s.width,
         shape: None,
@@ -618,6 +622,7 @@ fn run_pipewire(
                 width: w as u32,
                 height: h as u32,
                 bgra,
+                gpu: None,
             });
         })
         .register()?;

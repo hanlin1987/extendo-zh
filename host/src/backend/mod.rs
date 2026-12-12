@@ -1,11 +1,43 @@
 //! Screen capture + input injection, one implementation per OS.
 
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use anyhow::Result;
 
 use crate::protocol::{MouseEvent, Touch};
+
+#[cfg(windows)]
+use windows::Win32::Graphics::Direct3D11::{ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D};
+
+/// The pointer arrow the host bakes into frames for viewers that have no
+/// cursor of their own. `X` is the black outline, `O` the white fill and `.`
+/// leaves the desktop pixel alone.
+///
+/// Shared between the two places that can draw it: the CPU path
+/// (`dxgi::draw_cursor`) and the GPU path (the video processor composites the
+/// same shape), so both look identical and the fallback is invisible.
+pub const POINTER_ARROW: [&str; 16] = [
+    "X...........",
+    "XX..........",
+    "XOX.........",
+    "XOOX........",
+    "XOOOX.......",
+    "XOOOOX......",
+    "XOOOOOX.....",
+    "XOOOOOOX....",
+    "XOOOOOOOX...",
+    "XOOOOOOOOX..",
+    "XOOOOOXXXXX.",
+    "XOOXOOX.....",
+    "XOX.XOOX....",
+    "XX..XOOX....",
+    "X....XOOX...",
+    ".....XXX....",
+];
+pub const POINTER_ARROW_W: u32 = 13;
+pub const POINTER_ARROW_H: u32 = 16;
 
 #[cfg(target_os = "linux")]
 mod mutter;
@@ -26,11 +58,130 @@ use dxgi as platform;
 compile_error!("Extendo supports Linux (GNOME) and Windows hosts only");
 
 /// A captured frame, tightly packed BGRA (stride = width * 4).
+///
+/// `bgra` is normally the whole picture. When the capture backend can hand the
+/// picture over as a GPU texture, `gpu` carries it instead and `bgra` may be
+/// empty: the encoder then converts and encodes it without the pixels ever
+/// reaching system memory.
 pub struct Frame {
     pub width: u32,
     pub height: u32,
     pub bgra: Vec<u8>,
+    /// Present when this frame is also available as a GPU texture.
+    pub gpu: Option<GpuFrame>,
 }
+
+/// The D3D11 device a capture runs on, shared with the encoder.
+///
+/// One device for both sides is what makes a texture handover possible at all:
+/// a texture can only be read by the device that created it (or through a
+/// shared handle, which needs a keyed mutex and is slower than the two copies
+/// it saves). The capture backend therefore builds the device and the encoder
+/// borrows it.
+#[cfg(windows)]
+pub struct GpuDevice {
+    pub device: ID3D11Device,
+    pub context: ID3D11DeviceContext,
+}
+
+/// The device is created without `D3D11_CREATE_DEVICE_SINGLETHREADED`, which is
+/// precisely the flag that turns on the runtime's internal locking, so the
+/// capture thread and the encode thread may both call into it. `Send` comes
+/// from `windows-rs`; sharing an `Arc` only adds the `Sync` requirement.
+#[cfg(windows)]
+unsafe impl Sync for GpuDevice {}
+
+/// One cursor bitmap, in the layout a frame uses (BGRA, straight alpha).
+///
+/// The desktop's pointer is whatever the focused window asked for: an I-beam in
+/// a text field, a hand over a link, a resize arrow on a window edge, and in
+/// some apps a bitmap of their own. Baking a fixed arrow into the picture made
+/// every one of those look identical, so capture now keeps the real shape.
+///
+/// `serial` is the version of the bitmap: capture bumps it whenever the cursor
+/// changes, and the GPU side uploads a new texture only when it sees a
+/// different number. An animated cursor therefore costs one small upload per
+/// animation frame instead of one per video frame.
+#[cfg(windows)]
+pub struct CursorSprite {
+    pub width: u32,
+    pub height: u32,
+    /// The pixel the pointer is anchored at, counted from the sprite's corner.
+    pub hot_x: u32,
+    pub hot_y: u32,
+    /// `width * height` pixels, BGRA, straight (non-premultiplied) alpha.
+    pub bgra: Arc<Vec<u8>>,
+    pub serial: u64,
+}
+
+#[cfg(windows)]
+impl CursorSprite {
+    /// The built-in arrow: drawn until the desktop says what its cursor looks
+    /// like, and kept as the last resort if it never says.
+    pub fn arrow() -> Self {
+        let mut bgra = vec![0u8; (POINTER_ARROW_W * POINTER_ARROW_H * 4) as usize];
+        for (y, line) in POINTER_ARROW.iter().enumerate() {
+            for (x, c) in line.bytes().enumerate() {
+                let i = ((y as u32 * POINTER_ARROW_W + x as u32) * 4) as usize;
+                bgra[i..i + 4].copy_from_slice(&match c {
+                    b'X' => [0, 0, 0, 255],
+                    b'O' => [255, 255, 255, 255],
+                    _ => [0, 0, 0, 0],
+                });
+            }
+        }
+        Self {
+            width: POINTER_ARROW_W,
+            height: POINTER_ARROW_H,
+            hot_x: 0,
+            hot_y: 0,
+            bgra: Arc::new(bgra),
+            // Reserved for the fallback: every real shape gets 1 or more, so a
+            // sprite that arrives later always replaces this one.
+            serial: 0,
+        }
+    }
+}
+
+/// Where the pointer goes and what it looks like.
+///
+/// `x`/`y` are the hotspot in frame pixels — the same point the desktop uses —
+/// so the sprite's own `hot_x`/`hot_y` has to be subtracted to get its corner.
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct PointerDraw {
+    pub x: i32,
+    pub y: i32,
+    pub sprite: Arc<CursorSprite>,
+}
+
+/// A captured picture that still lives in GPU memory.
+#[cfg(windows)]
+#[derive(Clone)]
+pub struct GpuFrame {
+    /// BGRA texture owned by the capture ring; valid until the ring wraps.
+    pub texture: ID3D11Texture2D,
+    /// The device `texture` belongs to — the encoder must be using the same one.
+    pub device: Arc<GpuDevice>,
+    /// Raised by the encoder when it cannot take a texture (no NVENC, a failed
+    /// GPU conversion, a stream that has to be scaled). Capture then also reads
+    /// the pixels back, so the CPU paths keep working instead of the session
+    /// going black.
+    pub need_pixels: Arc<AtomicBool>,
+    /// Where to composite the pointer, in frame pixels, and its shape.
+    pub cursor: Option<PointerDraw>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Off Windows there is no texture to hand over; the type still exists so the
+/// `Frame` shape and its literals stay identical on every platform.
+#[cfg(not(windows))]
+#[derive(Clone)]
+pub struct GpuFrame;
+
+#[cfg(not(windows))]
+pub struct GpuDevice;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Mode {
@@ -73,10 +224,21 @@ pub struct CaptureRequest {
 /// mouse needs no video encoding.
 #[derive(Clone, Debug)]
 pub struct CursorUpdate {
-    /// Hotspot position as a fraction of the frame (0.0..=1.0).
+    /// Hotspot position as a fraction of the frame.
+    ///
+    /// Outside `0.0..=1.0` when the pointer is on a neighbouring screen: the
+    /// desktop has one pointer, and "which way it left" is only expressible in
+    /// coordinates that keep counting past the edge (v0.8.0).
     pub x: f32,
     pub y: f32,
+    /// Windows is showing a pointer somewhere on the desktop - not "on this
+    /// screen". [`Self::away`] answers that half.
     pub visible: bool,
+    /// Which side of this screen the pointer is on, [`away::HERE`] when it is
+    /// on it. A viewer that only knows its own picture can then pin the arrow
+    /// to that edge instead of hiding it, so the pointer visibly leaves
+    /// instead of vanishing (v0.8.0).
+    pub away: u8,
     /// Windows is moving or resizing a window, so the frame already carries a
     /// cursor of its own. The viewer uses this to decide whether to draw its
     /// own arrow: two arrows only look wrong when they separate, which is
@@ -92,6 +254,18 @@ pub struct CursorUpdate {
     /// New cursor image, only when the shape changed and could not be
     /// recognised - a themed or animated cursor still travels as pixels.
     pub image: Option<CursorImage>,
+}
+
+/// Where the desktop's single pointer is, relative to the streamed screen.
+///
+/// Numbered for the wire: zero means "on this screen", so a viewer that does
+/// not know the field at all behaves exactly as before.
+pub mod away {
+    pub const HERE: u8 = 0;
+    pub const LEFT: u8 = 1;
+    pub const RIGHT: u8 = 2;
+    pub const ABOVE: u8 = 3;
+    pub const BELOW: u8 = 4;
 }
 
 /// The Windows standard cursor shapes, numbered so the wire format stays one

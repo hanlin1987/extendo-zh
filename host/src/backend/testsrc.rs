@@ -78,7 +78,12 @@ fn render(w: u32, h: u32, t: u64) -> Frame {
             buf[i + 3] = 255;
         }
     }
-    Frame { width: w, height: h, bgra: buf }
+    Frame {
+        width: w,
+        height: h,
+        bgra: buf,
+        gpu: None,
+    }
 }
 
 /// 测试源没有屏幕可注入，但把收到的东西记一笔很有用：排查「客户端是不是

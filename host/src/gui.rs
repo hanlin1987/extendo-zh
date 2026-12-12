@@ -11,7 +11,9 @@ use egui::{
 
 use crate::backend::{self, Mode};
 use crate::files::human_size;
-use crate::state::{AdbDevice, PairingDecision, SessionCommand, Shared, TransferState};
+use crate::state::{
+    AdbDevice, CodecPref, PairingDecision, SessionCommand, Shared, TransferState,
+};
 use crate::{mirror, storage};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -669,6 +671,98 @@ impl App {
                             backend::install_virtual_display(s.tablet_size);
                         }
                     });
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("更改将在下次连接时生效。")
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                if connected && ui.small_button("立即应用").clicked() {
+                    app.shared.command(SessionCommand::Disconnect);
+                }
+            });
+        });
+    }
+
+    fn codec_card(&mut self, ui: &mut Ui) {
+        let p = self.palette();
+        let connected = self.shared.status().viewer().is_some();
+        self.card(ui, "编码器优先级", |app, ui| {
+            ui.label(
+                RichText::new(
+                    "拖动排列，越靠上越优先；显卡或客户端不支持时会自动往下退。",
+                )
+                .size(12.0)
+                .color(p.muted),
+            );
+            if std::env::var_os("SMON_CODEC").is_some() {
+                ui.label(
+                    RichText::new("注意：当前进程设了 SMON_CODEC，它会临时覆盖这里的顺序。")
+                        .size(11.0)
+                        .color(p.warn),
+                );
+            }
+            ui.add_space(6.0);
+            let mut order = app.shared.settings().codec_order;
+            let mut changed = false;
+            for i in 0..order.len() {
+                let target = order[i];
+                let (_zone, dropped) = ui.dnd_drop_zone::<CodecPref, _>(
+                    Frame::default()
+                        .fill(p.bg)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(12, 8)),
+                    |ui| {
+                        let drag = ui.dnd_drag_source(
+                            egui::Id::new(("codec_order", i)),
+                            target,
+                            |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label(RichText::new("拖动").size(11.0).color(p.muted));
+                                    ui.label(RichText::new(target.label()).strong().color(p.text));
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        // 展开式实心三角，比细线箭头更贴合这版 UI；
+                                        // 中文字体里 ▲▼ 都有字形，不会显示成方框。
+                                        if ui
+                                            .small_button(RichText::new("▼").size(10.0))
+                                            .clicked()
+                                            && i + 1 < order.len()
+                                        {
+                                            order.swap(i, i + 1);
+                                            changed = true;
+                                        }
+                                        if ui
+                                            .small_button(RichText::new("▲").size(10.0))
+                                            .clicked()
+                                            && i > 0
+                                        {
+                                            order.swap(i - 1, i);
+                                            changed = true;
+                                        }
+                                    });
+                                });
+                            },
+                        );
+                        drag.response.on_hover_cursor(egui::CursorIcon::Grab);
+                    },
+                );
+                if let Some(dragged) = dropped {
+                    if let Some(from) = order.iter().position(|c| *c == *dragged) {
+                        if from != i {
+                            let item = order.remove(from);
+                            order.insert(i, item);
+                            changed = true;
+                        }
+                    }
+                }
+            }
+            if changed {
+                app.update_setting(|s| s.codec_order = order.clone());
+                app.shared.changed();
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {
@@ -1630,6 +1724,7 @@ impl eframe::App for App {
                                 self.status_card(ui);
                                 self.connect_card(ui);
                                 self.display_card(ui);
+                                self.codec_card(ui);
                                 self.files_card(ui);
                                 self.security_card(ui);
                                 self.options_card(ui);

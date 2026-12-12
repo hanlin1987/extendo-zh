@@ -352,16 +352,24 @@ pub fn write_rate(
 }
 
 pub fn write_cursor(w: &mut impl Write, c: &crate::backend::CursorUpdate) -> io::Result<()> {
-    let mut payload = Vec::with_capacity(20);
+    let mut payload = Vec::with_capacity(24);
     // bit 0: visible, bit 1: image follows, bit 2: a window drag is in
-    // progress, so the frame carries a cursor too, bit 3: a shape id follows.
+    // progress, so the frame carries a cursor too, bit 3: a shape id follows,
+    // bit 4: one byte says which side of this screen the pointer is on.
     // Viewers that predate a bit simply ignore it - and they already skip
     // whatever they did not read, so trailing bytes stay compatible
-    // (v0.3.32, v0.3.34).
+    // (v0.3.32, v0.3.34, v0.8.0).
+    //
+    // The `away` byte travels last for the same reason the shape id does: the
+    // image block has to stay where older readers look for it. An old viewer
+    // gets a position outside 0..1 for a pointer that left this screen, which
+    // it clamps to the edge - near enough to "the pointer is over there" that
+    // the picture still makes sense.
     let flags = (c.visible as u8)
         | ((c.image.is_some() as u8) << 1)
         | ((c.dragging as u8) << 2)
-        | ((c.shape.is_some() as u8) << 3);
+        | ((c.shape.is_some() as u8) << 3)
+        | (((c.away != 0) as u8) << 4);
     payload.push(flags);
     payload.extend_from_slice(&c.x.to_be_bytes());
     payload.extend_from_slice(&c.y.to_be_bytes());
@@ -376,6 +384,9 @@ pub fn write_cursor(w: &mut impl Write, c: &crate::backend::CursorUpdate) -> io:
     // expect it.
     if let Some(shape) = c.shape {
         payload.push(shape.id());
+    }
+    if c.away != 0 {
+        payload.push(c.away);
     }
     write_message(w, MSG_CURSOR, &[&payload])
 }
@@ -603,4 +614,49 @@ fn read_u8(r: &mut impl Read) -> io::Result<u8> {
 
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, msg.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::backend::{away, CursorShape, CursorUpdate};
+
+    fn cursor(away: u8, shape: Option<CursorShape>) -> CursorUpdate {
+        CursorUpdate {
+            x: 1.25,
+            y: 0.5,
+            visible: true,
+            away,
+            dragging: false,
+            source_width: 2560,
+            shape,
+            image: None,
+        }
+    }
+
+    /// MSG_CURSOR 的 `away` 字节排在最后，位置可以越过 1.0。
+    ///
+    /// 这两个性质是同一件事的两半：旧客户端按 shape 之后的位置停手，多余字节
+    /// 一律跳过；新客户端才知道那一位是"指针在隔壁屏"（v0.8.0）。
+    #[test]
+    fn cursor_packet_carries_the_side_after_the_shape() {
+        let mut out = Vec::new();
+        write_cursor(&mut out, &cursor(away::RIGHT, Some(CursorShape::Arrow))).unwrap();
+        assert_eq!(out[0], MSG_CURSOR);
+        let payload = &out[5..];
+        assert_eq!(payload.len(), 1 + 4 + 4 + 2 + 1 + 1, "flags, x, y, width, shape, away");
+        assert_eq!(f32::from_be_bytes([payload[1], payload[2], payload[3], payload[4]]), 1.25);
+        assert_eq!(payload[0] & (1 << 4), 1 << 4, "bit 4 announces the trailing byte");
+        assert_eq!(*payload.last().unwrap(), away::RIGHT);
+    }
+
+    /// 指针在本屏时不追加字节：老客户端收到的报文与之前逐字节相同。
+    #[test]
+    fn cursor_packet_is_unchanged_while_the_pointer_is_here() {
+        let mut out = Vec::new();
+        write_cursor(&mut out, &cursor(away::HERE, Some(CursorShape::Arrow))).unwrap();
+        let payload = &out[5..];
+        assert_eq!(payload.len(), 1 + 4 + 4 + 2 + 1);
+        assert_eq!(payload[0] & (1 << 4), 0);
+    }
 }

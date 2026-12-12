@@ -11,6 +11,32 @@ use serde::{Deserialize, Serialize};
 use crate::backend::Mode;
 use crate::protocol;
 
+/// 面板里可拖拽的三种视频编码。
+///
+/// 名字写成固定的小写字符串存进 settings.json，以后加编码也不会让老配置
+/// 读不出来。窗口和串流线程都只用这个跨平台类型；真正映射到 NVENC GUID
+/// 的动作留给 Windows 下的 hw_encoder::Codec。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CodecPref {
+    H264,
+    Hevc,
+    Av1,
+}
+
+impl CodecPref {
+    pub const ALL: [Self; 3] = [Self::H264, Self::Hevc, Self::Av1];
+
+    /// 面板上显示的短名字。用 H.265 作为 HEVC 的别名，和日志保持一致。
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::H264 => "H.264",
+            Self::Hevc => "H.265 (HEVC)",
+            Self::Av1 => "AV1",
+        }
+    }
+}
+
 /// User settings, saved to the config directory as JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -54,6 +80,10 @@ pub struct Settings {
     /// 结果就是默认值改了、用户看到的还是开着。
     #[serde(default)]
     pub settings_version: u32,
+    /// 用户拖拽出来的编码器优先顺序。最前面先尝试，驱动/客户端不支持时
+    /// 自动往下退。只存名字，避免把 Windows 专用的 Codec 类型带进设置文件。
+    #[serde(default)]
+    pub codec_order: Vec<CodecPref>,
     /// Last tablet's screen size after scaling, for sizing the Windows
     /// virtual display when setting it up.
     pub tablet_size: Option<(u32, u32)>,
@@ -160,6 +190,9 @@ impl Default for Settings {
             autostart: Vec::new(),
             autostart_close: true,
             autostart_close_min: 1.0,
+            // 实测 H.264 的端到端延迟最低，所以新装用户的默认顺序是它优先。
+            // 老配置文件缺这个字段时会在 load() 里补成同样的顺序。
+            codec_order: CodecPref::ALL.to_vec(),
             tablet_size: None,
             run_in_background: true,
             // 0 = 还没迁移过；load() 会把它推到 1，见那个字段的注释。
@@ -203,6 +236,13 @@ impl Settings {
         if s.settings_version < 2 {
             s.bitrate_mbps = 0;
             s.settings_version = 2;
+        }
+        // 老配置没有 codec_order，Serde 会给一个空 Vec；空/重复/漏项都视为
+        // "用户没排过"，补成默认顺序。用户真正拖过、三种都齐全的顺序不改。
+        let complete = s.codec_order.len() == CodecPref::ALL.len()
+            && CodecPref::ALL.iter().all(|c| s.codec_order.contains(c));
+        if !complete {
+            s.codec_order = CodecPref::ALL.to_vec();
         }
         // 上限被设成 0 时 fps 只作为"客户端选自动"的默认值，不再限制。
         s

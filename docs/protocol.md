@@ -75,7 +75,14 @@ Host → client:
 |------|------|---------|
 | 1 | video | `u64 pts_us`, then one H.264 access unit in Annex B format. Keyframes carry SPS and PPS. |
 | 2 | resize | `u16 width`, `u16 height`. The next video message is a keyframe. |
-| 3 | cursor | `u8 flags` (bit 0 visible, bit 1 image follows), `f32 x`, `f32 y` (hotspot, 0.0–1.0 of the video), `u16 source_width`. If bit 1: `u16 width`, `u16 height`, `u16 hot_x`, `u16 hot_y`, then `width*height*4` bytes of premultiplied RGBA. |
+| 3 | cursor | `u8 flags`, `f32 x`, `f32 y` (hotspot, fraction of the video), `u16 source_width`. Flags: bit 0 the desktop is showing a pointer, bit 1 image follows, bit 2 a window drag is running (the frame already carries a cursor), bit 3 a shape id follows, bit 4 an `away` byte follows. If bit 1: `u16 width`, `u16 height`, `u16 hot_x`, `u16 hot_y`, then `width*height*4` bytes of premultiplied RGBA. If bit 3: `u8 shape` (standard Windows cursor id, `0` = pixels). If bit 4: `u8 away` (`1` left, `2` right, `3` above, `4` below). |
+
+`x`/`y` run past 0.0–1.0 while the pointer is on a neighbouring screen: the
+desktop has one pointer and each stream covers one screen, so the overshoot is
+what says how far it has gone. `away` names the edge it left through; a viewer
+pins the arrow to that edge instead of hiding it. Both fields are appended at
+the end of the payload, so a viewer that does not know them reads exactly the
+bytes it expects and skips the rest.
 
 Client → host:
 

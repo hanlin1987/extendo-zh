@@ -124,13 +124,15 @@ fn encoder_threads() -> u16 {
     (cpus / 2).clamp(2, 8) as u16
 }
 
-/// Convert BGRA frame to NV12 (Y plane + interleaved UV plane).
+/// Convert BGRA frame to NV12 (Y plane + interleaved UV plane), writing into
+/// a caller-owned buffer so the NVENC path can reuse one allocation per
+/// session instead of allocating `width*height*3/2` bytes every frame.
 /// NVENC needs NV12 input; MFT path does the same CPU-side conversion.
 /// Uses BT.601 limited range (16-235) to match the MFT path in
 /// `hw_encoder.rs::bgra_to_nv12` — same colour space so both hardware
 /// paths look identical on the viewer.
-fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize) -> Vec<u8> {
-    let mut nv12 = vec![0u8; width * height * 3 / 2];
+pub(crate) fn bgra_to_nv12_into(bgra: &[u8], width: usize, height: usize, nv12: &mut Vec<u8>) {
+    nv12.resize(width * height * 3 / 2, 0);
     let y_size = width * height;
     for row in 0..height {
         for col in 0..width {
@@ -168,7 +170,6 @@ fn bgra_to_nv12(bgra: &[u8], width: usize, height: usize) -> Vec<u8> {
             }
         }
     }
-    nv12
 }
 
 /// Hardware encoder when available, software fallback otherwise. Both feed
@@ -191,37 +192,73 @@ impl VideoEncoder {
         fps: u32,
         bitrate_bps: u32,
         want: &[crate::hw_encoder::Codec],
+        device: Option<std::sync::Arc<crate::backend::GpuDevice>>,
     ) -> Result<Self> {
+        // Texture handover only exists on Windows (see `backend::GpuFrame`).
+        #[cfg(not(windows))]
+        let _ = device;
         // Try NVENC first (direct FFI, bypasses the MFT layer that ignored
         // force-keyframe on AV1). If every requested codec fails on NVENC,
         // fall back to MFT — then to software.
         #[cfg(windows)]
         {
+            // Keep the first NVENC failure reason. With two viewers the GPU's
+            // NVENC session limit is the usual cause; surface it in the GUI's
+            // "编码方式" tooltip instead of only in a transient log line.
+            let mut nvenc_reason: Option<String> = None;
             if crate::nvenc::available() {
-                for codec in want {
-                    match crate::nvenc::NvencEncoder::new(width, height, fps, bitrate_bps, *codec) {
-                        Ok(e) => {
-                            log::info!(
-                                "NVENC {} encoder: {}",
-                                match codec {
-                                    crate::hw_encoder::Codec::H264 => "H.264",
-                                    crate::hw_encoder::Codec::H265 => "H.265",
-                                    crate::hw_encoder::Codec::Av1 => "AV1",
-                                },
-                                e.name()
-                            );
-                            return Ok(Self::Nvenc(e));
-                        }
-                        Err(err) => {
-                            log::warn!(
-                                "NVENC {} failed: {}",
-                                match codec {
-                                    crate::hw_encoder::Codec::H264 => "H.264",
-                                    crate::hw_encoder::Codec::H265 => "H.265",
-                                    crate::hw_encoder::Codec::Av1 => "AV1",
-                                },
-                                format!("{err:#}")
-                            );
+                // Capture's device first, because that is what makes the
+                // texture handover possible. A hybrid laptop can have the
+                // monitor on the integrated GPU while NVENC lives on the
+                // discrete one, where that device cannot open a session at
+                // all — so fall back to a private device before giving up.
+                let mut devices = vec![device.clone()];
+                if device.is_some() {
+                    devices.push(None);
+                }
+                for dev in devices {
+                    if dev.is_none() && nvenc_reason.is_some() {
+                        log::warn!(
+                            "NVENC could not use the capture device; retrying on a private one \
+                             (frames will be read back to the CPU)"
+                        );
+                    }
+                    for codec in want {
+                        match crate::nvenc::NvencEncoder::new(
+                            width,
+                            height,
+                            fps,
+                            bitrate_bps,
+                            *codec,
+                            dev.clone(),
+                        ) {
+                            Ok(e) => {
+                                log::info!(
+                                    "NVENC {} encoder: {}",
+                                    match codec {
+                                        crate::hw_encoder::Codec::H264 => "H.264",
+                                        crate::hw_encoder::Codec::H265 => "H.265",
+                                        crate::hw_encoder::Codec::Av1 => "AV1",
+                                    },
+                                    e.name()
+                                );
+                                return Ok(Self::Nvenc(e));
+                            }
+                            Err(err) => {
+                                let why = format!("{err:#}");
+                                log::warn!(
+                                    "NVENC {} failed: {}",
+                                    match codec {
+                                        crate::hw_encoder::Codec::H264 => "H.264",
+                                        crate::hw_encoder::Codec::H265 => "H.265",
+                                        crate::hw_encoder::Codec::Av1 => "AV1",
+                                    },
+                                    why
+                                );
+                                if nvenc_reason.is_none() {
+                                    nvenc_reason = Some(why);
+                                }
+                            }
                         }
                     }
                 }
@@ -231,10 +268,18 @@ impl VideoEncoder {
             // the NVENC session" behind a bare "software" badge in the GUI.
             match crate::hw_encoder::HwEncoder::new(width, height, fps, bitrate_bps, want) {
                 Ok(e) => return Ok(Self::Hw(e)),
-                Err(err) => log::warn!(
-                    "hardware encoder unavailable ({}); falling back to software",
-                    format!("{err:#}")
-                ),
+                Err(err) => {
+                    let mft = format!("{err:#}");
+                    log::warn!("hardware encoder unavailable ({mft}); falling back to software");
+                    if let Some(nv) = nvenc_reason {
+                        // MFT's own last_error (set inside try_new) is less useful
+                        // here: report why NVENC failed first, since that is the
+                        // preferred path and the session-limit hint lives there.
+                        crate::hw_encoder::set_last_error(format!(
+                            "NVENC: {nv}；MFT: {mft}"
+                        ));
+                    }
+                }
             }
         }
         #[cfg(not(windows))]
@@ -285,36 +330,25 @@ impl VideoEncoder {
 
     pub fn encode(&mut self, frame: &Frame, force_keyframe: bool) -> Result<Vec<u8>> {
         match self {
-            Self::Sw(e) => e.encode(frame, force_keyframe),
-            #[cfg(windows)]
-            Self::Hw(e) => e.encode(frame, force_keyframe),
-            #[cfg(windows)]
-            Self::Nvenc(e) => {
-                let (w, h) = e.size();
-                // NVENC needs NV12 input. BGRA frame may have odd dimensions
-                // — crop to even (matches the software encoder's behaviour).
-                let even_w = (frame.width & !1) as usize;
-                let even_h = (frame.height & !1) as usize;
-                // If source and encoder sizes differ, crop into a temp buffer.
-                let bgra: Vec<u8> = if frame.width as usize == even_w
-                    && frame.height as usize == even_h
-                    && even_w == w as usize
-                    && even_h == h as usize
-                {
-                    frame.bgra.clone()
-                } else {
-                    let mut cropped = Vec::with_capacity(even_w * even_h * 4);
-                    for row in 0..even_h {
-                        let start = row * frame.width as usize * 4;
-                        cropped.extend_from_slice(
-                            &frame.bgra[start..start + even_w * 4],
-                        );
-                    }
-                    cropped
-                };
-                let nv12 = bgra_to_nv12(&bgra, w as usize, h as usize);
-                e.encode(&nv12, force_keyframe)
+            Self::Sw(e) => {
+                if frame.bgra.is_empty() {
+                    return Ok(Vec::new());
+                }
+                e.encode(frame, force_keyframe)
             }
+            #[cfg(windows)]
+            Self::Hw(e) => {
+                if frame.bgra.is_empty() {
+                    return Ok(Vec::new());
+                }
+                e.encode(frame, force_keyframe)
+            }
+            #[cfg(windows)]
+            // `encode_frame` owns reusable crop/NV12 scratch buffers, so the
+            // hot path does no per-frame allocation (the old code cloned the
+            // whole BGRA frame even when sizes matched, then built a fresh
+            // NV12 Vec). See nvenc.rs::encode_frame.
+            Self::Nvenc(e) => e.encode_frame(frame, force_keyframe),
         }
     }
 
@@ -325,6 +359,17 @@ impl VideoEncoder {
             Self::Hw(_) => true,
             #[cfg(windows)]
             Self::Nvenc(_) => true,
+        }
+    }
+
+    /// True when this encoder converts and encodes captured textures without
+    /// the frame reaching the CPU. When false, the capture backend has to read
+    /// the pixels back (see `backend::GpuFrame::need_pixels`).
+    pub fn wants_gpu_input(&self) -> bool {
+        match self {
+            #[cfg(windows)]
+            Self::Nvenc(e) => e.gpu_active(),
+            _ => false,
         }
     }
 
@@ -377,7 +422,11 @@ impl VideoEncoder {
                 true
             }
             #[cfg(windows)]
-            Self::Nvenc(_) => false,
+            Self::Nvenc(e) => {
+                // NVENC supports changing the rate in-place via
+                // nvEncReconfigureEncoder. Only rebuild if the driver rejects it.
+                e.set_rate(fps, bitrate_bps)
+            }
         }
     }
 }

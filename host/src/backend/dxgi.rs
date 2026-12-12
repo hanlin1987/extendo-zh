@@ -23,8 +23,11 @@ use windows::Win32::Graphics::Direct3D11::{
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
     IDXGIResource, DXGI_ERROR_NOT_FOUND, DXGI_ERROR_WAIT_TIMEOUT,
-    DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
 };
+use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
@@ -52,8 +55,8 @@ use windows::Win32::System::SystemInformation::GetTickCount;
 
 use super::{parsec, vdd};
 use super::{
-    Capture, CaptureRequest, CursorImage, CursorShape, CursorUpdate, Frame, FrameSlot, InputSink,
-    Mode, ScreenDesc,
+    away, Capture, CaptureRequest, CursorImage, CursorShape, CursorSprite, CursorUpdate, Frame,
+    FrameSlot, GpuDevice, GpuFrame, InputSink, Mode, PointerDraw, ScreenDesc,
 };
 use crate::protocol::{MouseButton, MouseEvent, Touch, TouchAction};
 
@@ -332,7 +335,15 @@ pub fn diag() -> Result<Vec<String>> {    use windows::Win32::Graphics::Gdi::{En
         }
 
         // What duplication reports; this is what the capture path uses.
-        match Duplicator::new(o, false, None, Arc::new(AtomicBool::new(false))) {
+        match Duplicator::new(
+            o,
+            false,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            false,
+            Arc::new(AtomicBool::new(false)),
+        ) {
             Ok(d) => {
                 let desc = unsafe { d.dup.GetDesc() };
                 line.push_str(&format!(
@@ -608,6 +619,22 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
     // Viewer-driven "stop baking the pointer" switch (touch mode). Default is
     // false: the arrow is drawn into the frames, exactly as before.
     let cursor_hidden = Arc::new(AtomicBool::new(false));
+    // Texture handover: the captured picture goes to the encoder as a D3D11
+    // texture instead of an 8 MB readback plus upload per frame. Only useful
+    // when NVENC does the encoding — a software or MFT encoder needs pixels.
+    // `SMON_GPU_CAPTURE=0` turns it off, for A/B testing and as a way out if a
+    // driver misbehaves.
+    let gpu_frames = crate::nvenc::available()
+        && std::env::var("SMON_GPU_CAPTURE").map_or(true, |v| {
+            let v = v.trim().to_ascii_lowercase();
+            v != "0" && v != "off" && v != "false"
+        });
+    if !gpu_frames {
+        log::info!("capture keeps frames in system memory (GPU texture handover off)");
+    }
+    // Raised when the encoder cannot use a texture, so the CPU paths still get
+    // their pixels.
+    let need_pixels = Arc::new(AtomicBool::new(!gpu_frames));
     let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
     {
         let slot = slot.clone();
@@ -618,7 +645,12 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
         let device = name.clone();
         let cursor_overlay = req.cursor_overlay;
         let cursor_hidden = cursor_hidden.clone();
+        let need_pixels = need_pixels.clone();
         thread::Builder::new().name("dxgi".into()).spawn(move || {
+            // Desktop duplication blocks in the driver waiting for the next
+            // present; at NORMAL priority that wait ends later than the
+            // desktop actually changed, and every frame is late by that much.
+            crate::server::raise_thread_priority("capture");
             // COM objects are not Send: re-enumerate inside the capture thread.
             let result = (|| -> Result<()> {
                 let req = CaptureRequest {
@@ -649,7 +681,15 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
                             "screen capture cancelled while the display was still held by another app"
                         ));
                     }
-                    match Duplicator::new(&target, cursor_overlay, cursor_tx.clone(), cursor_hidden.clone()) {
+                    match Duplicator::new(
+                        &target,
+                        cursor_overlay,
+                        cursor_tx.clone(),
+                        cursor_hidden.clone(),
+                        None,
+                        gpu_frames,
+                        need_pixels.clone(),
+                    ) {
                         Ok(d) => break d,
                         Err(e) => {
                             attempts += 1;
@@ -686,7 +726,7 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
             carry: (0.0, 0.0),
             scroll_carry: (0.0, 0.0),
             touch_ready: false,
-            touch_broken: false,
+            touch_broken_until: None,
             touch_fails: 0,
             touch_map: Vec::new(),
         }))),
@@ -722,6 +762,20 @@ struct Duplicator {
     name: String,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
+    /// The same device, shareable with the encoder. A texture can only be read
+    /// by the device that created it, so this is what lets a captured frame be
+    /// encoded without a round trip through system memory.
+    gpu_device: Arc<GpuDevice>,
+    /// Whether frames are delivered as GPU textures (`gpu_convert` path).
+    gpu_frames: bool,
+    /// Set by the encoder when it cannot take a texture; frames then also carry
+    /// pixels so the CPU paths keep working.
+    need_pixels: Arc<AtomicBool>,
+    /// BGRA textures the captured picture is copied into, rotated per frame.
+    /// Three deep because the encoder may still be reading the frame before
+    /// last while the next one is being written.
+    ring: Vec<(ID3D11Texture2D, u32, u32)>,
+    ring_idx: usize,
     output: IDXGIOutput1,
     dup: IDXGIOutputDuplication,
     staging: Option<(ID3D11Texture2D, u32, u32)>,
@@ -749,10 +803,15 @@ struct Duplicator {
     /// tells the host to stop drawing the arrow into the frames.
     cursor_hidden: Arc<AtomicBool>,
     /// Last pointer state handed to `cursor_tx`, so an unchanged pointer
-    /// sends nothing. Coordinates are desktop ones plus "is it on this
-    /// monitor", because a move within the same spot on another screen is not
-    /// a change the viewer can see.
-    sent_cursor: Option<(i32, i32, bool, bool, usize)>,
+    /// sends nothing. Coordinates are desktop ones plus where the pointer is
+    /// relative to this monitor ([`place`]), because a move within the same
+    /// spot on another screen is not a change the viewer can see.
+    sent_cursor: Option<(i32, i32, u8, bool, usize)>,
+    /// When the pointer last moved or changed state. While it is moving the
+    /// capture loop waits in short slices, so the position flows at the
+    /// mouse's own rate even when the picture behind it is parked - which is
+    /// every moment the pointer is busy on *another* monitor (v0.8.0).
+    last_pointer_move: Instant,
     /// When the last pointer-triggered frame was captured, for the rate limit.
     last_pointer_frame: Instant,
     /// When the last update went out on the cursor channel, for the heartbeat.
@@ -760,9 +819,9 @@ struct Duplicator {
     /// When `GetCursorInfo` first stopped reporting a cursor. The pointer is
     /// only treated as hidden once [`CURSOR_HIDE_GRACE`] has passed.
     hidden_since: Option<Instant>,
-    /// The last `(on this monitor, flags)` pair written to the log, so the
-    /// capture loop reports a change once instead of every iteration.
-    last_pointer_log: Option<(bool, u32)>,
+    /// The last `(where the pointer is, flags)` pair written to the log, so
+    /// the capture loop reports a change once instead of every iteration.
+    last_pointer_log: Option<(u8, u32)>,
     /// Whether the last sample thought Windows was moving or resizing a
     /// window, i.e. the frame already carries a cursor of its own.
     last_drag: bool,
@@ -775,6 +834,20 @@ struct Duplicator {
     /// Shape key already handed to the viewer, so a heartbeat does not repeat
     /// the pixels and a new session still gets them once.
     sent_shape: Option<usize>,
+    /// The desktop's real cursor, as handed over by DXGI. Desktop duplication
+    /// excludes the pointer from the picture and reports the shape separately
+    /// (`GetFramePointerShape`); keeping it means the baked pointer is the one
+    /// the physical screen shows - I-beam, hand, resize arrow, a themed set.
+    /// `None` until the first frame that carries one.
+    pointer: Option<Arc<CursorSprite>>,
+    /// Buffer reused by `GetFramePointerShape`: a shape arrives when it changes
+    /// (and on the first frame after duplication starts), not per frame.
+    pointer_buf: Vec<u8>,
+    /// Version of [`Self::pointer`], bumped on every new shape so the GPU side
+    /// knows when to re-upload its cursor texture.
+    pointer_serial: u64,
+    /// Shape read through GDI, used while DXGI has not handed one over yet.
+    gdi_sprite: Option<(usize, Arc<CursorSprite>)>,
 }
 
 /// The fastest a pointer-only change may force a full capture + encode when
@@ -783,6 +856,22 @@ struct Duplicator {
 /// about one frame per its own interval - so letting the mouse's event rate
 /// drive capture is what starves real frames (v0.4.4).
 const POINTER_FRAME_MIN: Duration = Duration::from_millis(20);
+
+/// How long `AcquireNextFrame` waits when nothing suggests work is coming.
+const CAPTURE_WAIT_MS: u32 = 100;
+
+/// How long it waits while the pointer is moving and the viewer draws the
+/// arrow itself. 125 slices a second is the mouse's own reporting rate; a
+/// longer slice would step the arrow, and only the *wait* is repeated - a
+/// frame that arrives returns from `AcquireNextFrame` immediately.
+const POINTER_SLICE_MS: u32 = 8;
+
+/// How long after the last pointer move the short slices stop.
+///
+/// Long enough to bridge the gap between two strokes of a drag (a mouse can
+/// pause for 200 ms mid-gesture), short enough that a parked mouse goes back
+/// to the idle wait almost at once.
+const POINTER_FAST_WINDOW: Duration = Duration::from_millis(300);
 
 /// How long `GetCursorInfo` may report "no cursor" before the viewer is told
 /// the pointer is gone.
@@ -809,28 +898,60 @@ impl Duplicator {
         cursor_overlay: bool,
         cursor_tx: Option<mpsc::Sender<CursorUpdate>>,
         cursor_hidden: Arc<AtomicBool>,
+        gpu: Option<Arc<GpuDevice>>,
+        gpu_frames: bool,
+        need_pixels: Arc<AtomicBool>,
     ) -> Result<Self> {
         unsafe {
-            let mut device = None;
-            let mut context = None;
-            D3D11CreateDevice(
-                &target.adapter,
-                D3D_DRIVER_TYPE_UNKNOWN,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut device),
-                None,
-                Some(&mut context),
-            )
-            .context("D3D11CreateDevice")?;
-            let device = device.ok_or_else(|| anyhow!("no D3D11 device"))?;
-            let context = context.ok_or_else(|| anyhow!("no D3D11 context"))?;
-            let dup = target
-                .output
-                .DuplicateOutput(&device)
+            let create_device = || -> Result<(ID3D11Device, ID3D11DeviceContext)> {
+                let mut device = None;
+                let mut context = None;
+                D3D11CreateDevice(
+                    &target.adapter,
+                    D3D_DRIVER_TYPE_UNKNOWN,
+                    HMODULE::default(),
+                    D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                    None,
+                    D3D11_SDK_VERSION,
+                    Some(&mut device),
+                    None,
+                    Some(&mut context),
+                )
+                .context("D3D11CreateDevice")?;
+                Ok((
+                    device.ok_or_else(|| anyhow!("no D3D11 device"))?,
+                    context.ok_or_else(|| anyhow!("no D3D11 context"))?,
+                ))
+            };
+            let (mut gpu_device, reused) = match gpu {
+                Some(g) => (g, true),
+                None => {
+                    let (device, context) = create_device()?;
+                    (Arc::new(GpuDevice { device, context }), false)
+                }
+            };
+            let mut duplicated = target.output.DuplicateOutput(&gpu_device.device);
+            // A reused device was made for the monitor this session started on.
+            // If the layout moved the screen to another adapter, duplication is
+            // refused; a private device still works, and `need_pixels` keeps the
+            // stream correct at the cost of the texture handover.
+            if duplicated.is_err() && reused {
+                let why = match &duplicated {
+                    Err(e) => format!("{e}"),
+                    Ok(_) => String::new(),
+                };
+                log::warn!(
+                    "duplicating {} with the shared GPU device failed ({why}); using a private device",
+                    target.name
+                );
+                let (device, context) = create_device()?;
+                gpu_device = Arc::new(GpuDevice { device, context });
+                duplicated = target.output.DuplicateOutput(&gpu_device.device);
+            }
+            let dup = duplicated
                 .context("DuplicateOutput (another app may already be duplicating this screen)")?;
+            let device = gpu_device.device.clone();
+            let context = gpu_device.context.clone();
             let dupl_desc = dup.GetDesc();
             // EXTENDO_ROTATION overrides the detected turn while testing on a
             // monitor whose driver reports the wrong one (1 = none, 2/3/4 = 90°/180°/270°).
@@ -870,10 +991,26 @@ impl Duplicator {
                 target.width(),
                 target.height()
             );
+            // Turning the picture is done on the CPU (`rotate_frame`), which
+            // needs the pixels: only an unturned monitor keeps them in VRAM.
+            let mut gpu_frames = gpu_frames;
+            if gpu_frames && rotation != 1 {
+                log::info!(
+                    "GPU texture handover off: {} is turned {}°, and the turn is done on the CPU",
+                    target.name,
+                    (rotation - 1) * 90
+                );
+                gpu_frames = false;
+            }
             Ok(Self {
                 name: target.name.clone(),
                 device,
                 context,
+                gpu_device,
+                gpu_frames,
+                need_pixels,
+                ring: Vec::new(),
+                ring_idx: 0,
                 output: target.output.clone(),
                 dup,
                 staging: None,
@@ -884,12 +1021,17 @@ impl Duplicator {
                 sent_cursor: None,
                 last_pointer_frame: Instant::now(),
                 last_cursor_send: Instant::now(),
+                last_pointer_move: Instant::now(),
                 hidden_since: None,
                 last_pointer_log: None,
                 last_drag: false,
                 shape_key: None,
                 shape: None,
                 sent_shape: None,
+                pointer: None,
+                pointer_buf: Vec::new(),
+                pointer_serial: 0,
+                gdi_sprite: None,
                 origin: (target.rect.left, target.rect.top),
                 size: (target.width() as i32, target.height() as i32),
                 rotation,
@@ -955,6 +1097,11 @@ impl Duplicator {
                 self.cursor_overlay,
                 self.cursor_tx.clone(),
                 self.cursor_hidden.clone(),
+                // Reuse the device the encoder is built on, so the texture
+                // handover survives a lock screen or an unlock.
+                Some(self.gpu_device.clone()),
+                self.gpu_frames,
+                self.need_pixels.clone(),
             ) {
                 *self = fresh;
                 return Ok(());
@@ -968,7 +1115,7 @@ impl Duplicator {
     /// nothing. The shape travels with the update, but only when it changes:
     /// an arrow becoming a resize arrow is a handful of bytes once, while the
     /// position keeps flowing at the mouse's own rate.
-    fn push_cursor(&mut self, here: bool, drag: bool, hcursor: HCURSOR) {
+    fn push_cursor(&mut self, drag: bool, hcursor: HCURSOR) {
         let Some(tx) = self.cursor_tx.clone() else {
             return;
         };
@@ -1003,14 +1150,19 @@ impl Duplicator {
                 log::info!("pointer shape {}x{} hotspot {},{}", s.width, s.height, s.hot_x, s.hot_y);
             }
         }
-        // "On this monitor" is part of the state: the desktop has one pointer,
-        // and a monitor the pointer is not on must not draw it at all.
+        // Where the pointer is relative to this monitor is part of the state:
+        // the desktop has one pointer, and crossing to the next screen is a
+        // change the viewer must see even though nothing here moved. It used
+        // to be a bool that meant "on this monitor", which is why leaving was
+        // indistinguishable from a hidden pointer and the arrow simply
+        // disappeared at the edge (v0.8.0).
         //
-        // `drag` rides along as its own flag instead of forcing `visible`
-        // false: whether a second arrow is acceptable is the viewer's call,
+        // `drag` rides along as its own flag instead of forcing the pointer
+        // "away": whether a second arrow is acceptable is the viewer's call,
         // and pinning it here took the pointer off the packet-rate path
         // during every drag (v0.3.32).
-        let state = (self.cursor.0, self.cursor.1, here, drag, shape_key);
+        let spot = place(self.cursor, self.origin, self.size);
+        let state = (self.cursor.0, self.cursor.1, spot, drag, shape_key);
         // Repeat an unchanged state now and then: the viewer can lose the
         // arrow on its own (see [`CURSOR_HEARTBEAT`]) and only the host can
         // put it back.
@@ -1022,13 +1174,14 @@ impl Duplicator {
         // a rebuild (v0.3.26).
         if self.sent_cursor.is_none() {
             log::info!(
-                "pointer channel: cursor ({}, {}), monitor origin ({}, {}), size {}x{}, on this monitor {here}",
+                "pointer channel: cursor ({}, {}), monitor origin ({}, {}), size {}x{}, {}",
                 self.cursor.0,
                 self.cursor.1,
                 self.origin.0,
                 self.origin.1,
                 w,
-                h
+                h,
+                describe(spot)
             );
         }
         // The pixels go out when the shape changes and on the first update of
@@ -1044,7 +1197,15 @@ impl Duplicator {
         let update = CursorUpdate {
             x: (self.cursor.0 - self.origin.0) as f32 / w as f32,
             y: (self.cursor.1 - self.origin.1) as f32 / h as f32,
-            visible: here,
+            // "Shown at all" and "shown here" are two answers now: a pointer
+            // on the next screen is still worth telling the viewer about, and
+            // the position - which keeps counting past 1.0 - says how far.
+            visible: spot != POINTER_HIDDEN,
+            away: if (away::LEFT..=away::BELOW).contains(&spot) {
+                spot
+            } else {
+                away::HERE
+            },
             dragging: drag,
             source_width: w as u32,
             shape: vector,
@@ -1103,6 +1264,7 @@ impl Duplicator {
                 }
             };
             let here = pointer_on(self.cursor, self.origin, self.size);
+            let spot = place(self.cursor, self.origin, self.size);
             // Windows composites the real cursor into the desktop image while
             // it moves or resizes a window. The frame therefore carries an
             // arrow of its own, and ours must step aside for the duration -
@@ -1119,31 +1281,48 @@ impl Duplicator {
             // produced it. "The host thinks the pointer is on the other
             // monitor" and "the host has no pointer at all" look identical
             // from the tablet, and only this line tells them apart (v0.3.27).
-            if self.last_pointer_log != Some((here, flags)) {
+            if self.last_pointer_log != Some((spot, flags)) {
                 log::info!(
-                    "pointer: ({}, {}) flags 0x{:x} -> on this monitor {here} (monitor {}x{} at {}, {})",
+                    "pointer: ({}, {}) flags 0x{:x} -> {} (monitor {}x{} at {}, {})",
                     self.cursor.0,
                     self.cursor.1,
                     flags,
+                    describe(spot),
                     self.size.0,
                     self.size.1,
                     self.origin.0,
                     self.origin.1
                 );
-                self.last_pointer_log = Some((here, flags));
+                self.last_pointer_log = Some((spot, flags));
             }
             let here_before = pointer_on(before, self.origin, self.size);
             let pointer_moved = self.cursor != before;
             let channel = self.cursor_tx.is_some();
+            if pointer_moved {
+                self.last_pointer_move = Instant::now();
+            }
 
             // Pointer as its own channel: send the position, draw nothing.
             if channel {
-                self.push_cursor(here, drag, hcursor);
+                self.push_cursor(drag, hcursor);
             }
 
             let mut info = DXGI_OUTDUPL_FRAME_INFO::default();
             let mut resource: Option<IDXGIResource> = None;
-            let acquired = unsafe { self.dup.AcquireNextFrame(100, &mut info, &mut resource) };
+            // The wait doubles as the pointer's sampling period. With the
+            // picture parked, `AcquireNextFrame` only ever times out, so a
+            // long wait meant the position was read ten times a second - fine
+            // while the pointer is on this screen (a move there wakes the
+            // duplication immediately) and visibly steppy while it is on
+            // another one, where nothing here changes at all. Short slices
+            // while the mouse is moving cost four cheap syscalls per slice and
+            // go back to the idle wait 300 ms after it stops (v0.8.0).
+            let wait_ms = if channel && self.last_pointer_move.elapsed() < POINTER_FAST_WINDOW {
+                POINTER_SLICE_MS
+            } else {
+                CAPTURE_WAIT_MS
+            };
+            let acquired = unsafe { self.dup.AcquireNextFrame(wait_ms, &mut info, &mut resource) };
             match acquired {
                 Ok(()) => {}
                 Err(e) if e.code() == DXGI_ERROR_WAIT_TIMEOUT => {
@@ -1158,6 +1337,18 @@ impl Duplicator {
                     continue;
                 }
                 Err(e) => return Err(e.into()),
+            }
+
+            // The cursor's shape arrives with the frame, not inside the desktop
+            // image: duplication reports it when it changes (and once when the
+            // session starts), so this costs a few kilobytes a session rather
+            // than anything per frame.
+            if info.PointerShapeBufferSize > 0 {
+                if let Err(e) = self.read_pointer_shape(info.PointerShapeBufferSize) {
+                    // Keep whatever shape we already have: one bad read must
+                    // not cost the pointer for the rest of the session.
+                    log::warn!("pointer shape: {e:#}");
+                }
             }
 
             // A pointer that only moved is not a new picture, so it must not
@@ -1178,13 +1369,20 @@ impl Duplicator {
                 && (here || here_before)
                 && self.cursor_overlay
                 && !channel
+                // A hidden pointer (the viewer's touch mode) changes nothing
+                // visible, so it must not pull frames through at 50 Hz.
+                && !self.cursor_hidden.load(Ordering::Relaxed)
                 && self.last_pointer_frame.elapsed() >= POINTER_FRAME_MIN;
             if pointer_frame_due {
                 self.last_pointer_frame = Instant::now();
             }
 
-            let frame = if info.LastPresentTime != 0 || pointer_frame_due {
-                resource.as_ref().map(|r| self.copy_frame(r)).transpose()
+            let desktop_changed = info.LastPresentTime != 0;
+            let frame = if desktop_changed || pointer_frame_due {
+                resource
+                    .as_ref()
+                    .map(|r| self.copy_frame(r, desktop_changed))
+                    .transpose()
             } else {
                 Ok(None)
             };
@@ -1218,8 +1416,24 @@ impl Duplicator {
                     // `cursor_hidden` skips the draw for the viewer's touch
                     // mode: the pointer still lands under the finger, it
                     // just isn't baked into the picture.
-                    let (ox, oy) = self.origin;
-                    draw_cursor(&mut frame, self.cursor.0 - ox, self.cursor.1 - oy);
+                    let (ox, oy) = (self.origin.0, self.origin.1);
+                    let (cx, cy) = (self.cursor.0 - ox, self.cursor.1 - oy);
+                    // A texture frame has no pixels to write into: the pointer
+                    // rides along as a second video-processor stream instead,
+                    // composited by the encoder on the GPU. When the pixels
+                    // happen to be there anyway (CPU fallback), draw them in
+                    // so the two paths cannot disagree.
+                    let sprite = self.pointer_sprite(hcursor);
+                    if let Some(gpu) = frame.gpu.as_mut() {
+                        gpu.cursor = Some(PointerDraw {
+                            x: cx,
+                            y: cy,
+                            sprite: sprite.clone(),
+                        });
+                    }
+                    if frame.gpu.is_none() || !frame.bgra.is_empty() {
+                        draw_cursor(&mut frame, &sprite, cx, cy);
+                    }
                 }
                 slot.put(frame);
             }
@@ -1227,13 +1441,111 @@ impl Duplicator {
         Ok(())
     }
 
-    fn copy_frame(&mut self, resource: &IDXGIResource) -> Result<Frame> {
+    fn copy_frame(&mut self, resource: &IDXGIResource, desktop_changed: bool) -> Result<Frame> {
         unsafe {
             let texture: ID3D11Texture2D = resource.cast()?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             texture.GetDesc(&mut desc);
-            let needs_new =
-                !matches!(&self.staging, Some((_, w, h)) if *w == desc.Width && *h == desc.Height);
+            let (w, h) = (desc.Width, desc.Height);
+
+            // VRAM path: copy the desktop surface into one of our own textures
+            // and hand that to the encoder, so the picture never travels back to
+            // the CPU. The copy is a GPU-to-GPU blit (~0.1 ms at 1080p) and it
+            // also means the surface can be released immediately.
+            if self.gpu_frames && desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM {
+                let stale =
+                    !matches!(self.ring.first(), Some((_, rw, rh)) if *rw == w && *rh == h);
+                if stale {
+                    self.ring.clear();
+                    self.ring_idx = 0;
+                    for _ in 0..3 {
+                        let tex = crate::gpu_convert::create_texture(
+                            &self.device,
+                            w,
+                            h,
+                            DXGI_FORMAT_B8G8R8A8_UNORM,
+                        )?;
+                        self.ring.push((tex, w, h));
+                    }
+                }
+                // A pointer-only frame repeats the desktop that is already in
+                // the ring: the pointer is composited by the encoder, not
+                // written into this texture, so copying 16 MB again at 2560x1600
+                // would move the same picture through the GPU for nothing. The
+                // previous slot still holds it and is not reused until the next
+                // real desktop frame advances the ring past it.
+                if !desktop_changed
+                    && self.ring_idx > 0
+                    && !self.need_pixels.load(Ordering::Relaxed)
+                {
+                    let previous = self.ring[(self.ring_idx - 1) % self.ring.len()].0.clone();
+                    return Ok(Frame {
+                        width: w,
+                        height: h,
+                        bgra: Vec::new(),
+                        gpu: Some(GpuFrame {
+                            texture: previous,
+                            device: self.gpu_device.clone(),
+                            need_pixels: self.need_pixels.clone(),
+                            cursor: None,
+                            width: w,
+                            height: h,
+                        }),
+                    });
+                }
+                let slot = self.ring_idx % self.ring.len();
+                self.ring_idx = self.ring_idx.wrapping_add(1);
+                let target = self.ring[slot].0.clone();
+                self.context.CopyResource(&target, &texture);
+                // Pixels are only read when something downstream needs them
+                // (a software/MFT encoder, a stream that has to be scaled).
+                let bgra = if self.need_pixels.load(Ordering::Relaxed) {
+                    self.read_back(&texture, w, h)?
+                } else {
+                    Vec::new()
+                };
+                return Ok(Frame {
+                    width: w,
+                    height: h,
+                    bgra,
+                    gpu: Some(GpuFrame {
+                        texture: target,
+                        device: self.gpu_device.clone(),
+                        need_pixels: self.need_pixels.clone(),
+                        cursor: None,
+                        width: w,
+                        height: h,
+                    }),
+                });
+            }
+            if self.gpu_frames {
+                // Unusual surface format (HDR is R16G16B16A16_FLOAT): the video
+                // processor path is set up for 8-bit BGRA, so stay on the CPU.
+                self.gpu_frames = false;
+                log::info!(
+                    "GPU texture handover off: the desktop surface is {:?}, not 8-bit BGRA",
+                    desc.Format
+                );
+            }
+
+            let bgra = self.read_back(&texture, w, h)?;
+            Ok(Frame {
+                width: w,
+                height: h,
+                bgra,
+                gpu: None,
+            })
+        }
+    }
+
+    /// Copy a BGRA texture into a staging texture and map it into memory. This
+    /// is the old path, kept for the cases where something downstream needs the
+    /// pixels: a software encoder, a scaled stream, or the CPU arrow draw.
+    fn read_back(&mut self, texture: &ID3D11Texture2D, w: u32, h: u32) -> Result<Vec<u8>> {
+        unsafe {
+            let mut desc = D3D11_TEXTURE2D_DESC::default();
+            texture.GetDesc(&mut desc);
+            let needs_new = !matches!(&self.staging, Some((_, sw, sh)) if *sw == w && *sh == h);
             if needs_new {
                 let mut staging_desc = desc;
                 staging_desc.Usage = D3D11_USAGE_STAGING;
@@ -1246,11 +1558,11 @@ impl Duplicator {
                 self.device
                     .CreateTexture2D(&staging_desc, None, Some(&mut staging))?;
                 let staging = staging.ok_or_else(|| anyhow!("no staging texture"))?;
-                self.staging = Some((staging, desc.Width, desc.Height));
+                self.staging = Some((staging, w, h));
             }
-            let (staging, w, h) = self.staging.as_ref().unwrap();
-            let (w, h) = (*w as usize, *h as usize);
-            self.context.CopyResource(staging, &texture);
+            let (staging, _, _) = self.staging.as_ref().unwrap();
+            let (w, h) = (w as usize, h as usize);
+            self.context.CopyResource(staging, texture);
             let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
             self.context
                 .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))?;
@@ -1261,12 +1573,110 @@ impl Duplicator {
                 bgra.extend_from_slice(&src[row * pitch..row * pitch + w * 4]);
             }
             self.context.Unmap(staging, 0);
-            Ok(Frame {
-                width: w as u32,
-                height: h as u32,
-                bgra,
-            })
+            Ok(bgra)
         }
+    }
+
+    /// Reads the desktop's cursor shape out of the duplication.
+    ///
+    /// `size` is what the frame info says the buffer needs. This only runs when
+    /// the shape changed, and it is the one place that knows the three layouts
+    /// DXGI uses: a 32-bit bitmap with real alpha, a bitmap whose
+    /// "invert the screen" pixels are marked by alpha `0xFF`, and a monochrome
+    /// AND/XOR pair (what a text I-beam still is).
+    fn read_pointer_shape(&mut self, size: u32) -> Result<()> {
+        if size == 0 || size > 1 << 20 {
+            bail!("pointer shape buffer size {size} is out of range");
+        }
+        self.pointer_buf.resize(size as usize, 0);
+        let mut info = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+        let mut required = 0u32;
+        let mut shape = unsafe {
+            self.dup.GetFramePointerShape(
+                size,
+                self.pointer_buf.as_mut_ptr() as *mut _,
+                &mut required,
+                &mut info,
+            )
+        };
+        // The size from the frame info and the size the call wants can disagree
+        // when the desktop changed the cursor again in between; one retry with
+        // the size it asked for settles it.
+        if shape.is_err() && required as usize > self.pointer_buf.len() {
+            self.pointer_buf.resize(required as usize, 0);
+            shape = unsafe {
+                self.dup.GetFramePointerShape(
+                    required,
+                    self.pointer_buf.as_mut_ptr() as *mut _,
+                    &mut required,
+                    &mut info,
+                )
+            };
+        }
+        shape.map_err(|e| anyhow!("GetFramePointerShape failed: {e}"))?;
+
+        let serial = self.pointer_serial + 1;
+        let sprite = pointer_sprite(&self.pointer_buf, &info, serial)
+            .ok_or_else(|| anyhow!("unusable pointer shape (type {}, {}x{})", info.Type, info.Width, info.Height))?;
+        // Some drivers report the shape buffer on every frame instead of only
+        // on a change. An identical bitmap is not a new shape: keeping the old
+        // serial is what stops the GPU side from re-uploading it every frame.
+        if let Some(prev) = &self.pointer {
+            if prev.width == sprite.width
+                && prev.height == sprite.height
+                && prev.hot_x == sprite.hot_x
+                && prev.hot_y == sprite.hot_y
+                && prev.bgra.as_slice() == sprite.bgra.as_slice()
+            {
+                return Ok(());
+            }
+        }
+        if self.pointer.is_none() {
+            log::info!(
+                "pointer shape {}x{} type {}, hotspot {},{}",
+                sprite.width,
+                sprite.height,
+                info.Type,
+                sprite.hot_x,
+                sprite.hot_y
+            );
+        } else {
+            log::debug!(
+                "pointer shape {}x{} type {}",
+                sprite.width,
+                sprite.height,
+                info.Type
+            );
+        }
+        self.pointer_serial = serial;
+        self.pointer = Some(Arc::new(sprite));
+        Ok(())
+    }
+
+    /// What to bake for `hcursor`.
+    ///
+    /// DXGI's shape wins: it is the bitmap the screen is showing right now,
+    /// themed sets and animation frames included. It only arrives attached to a
+    /// frame, though, so for the first frames of a session - and on a desktop
+    /// that never sends one - fall back to reading the handle through GDI, and
+    /// to the built-in arrow if that fails too.
+    fn pointer_sprite(&mut self, hcursor: HCURSOR) -> Arc<CursorSprite> {
+        if let Some(sprite) = &self.pointer {
+            return sprite.clone();
+        }
+        let key = hcursor.0 as usize;
+        if let Some((k, sprite)) = &self.gdi_sprite {
+            if *k == key {
+                return sprite.clone();
+            }
+        }
+        self.pointer_serial += 1;
+        let sprite = match cursor_shape(hcursor) {
+            Some(image) => Arc::new(sprite_from_image(&image, self.pointer_serial)),
+            None => Arc::new(CursorSprite::arrow()),
+        };
+        self.gdi_sprite = Some((key, sprite.clone()));
+        sprite
     }
 }
 
@@ -1645,57 +2055,233 @@ fn crop_to_visible(
 }
 
 /// Is the pointer on the monitor occupying `origin..origin+size`?
-///
-/// A hidden pointer counts as "not here": Windows hides it for full-screen
-/// playback and the lock screen, and nothing should be drawn then.
 fn pointer_on(cursor: (i32, i32, bool), origin: (i32, i32), size: (i32, i32)) -> bool {
-    let (x, y, visible) = cursor;
-    visible
-        && size.0 > 0
-        && size.1 > 0
-        && x >= origin.0
-        && y >= origin.1
-        && x < origin.0 + size.0
-        && y < origin.1 + size.1
+    place(cursor, origin, size) == away::HERE
 }
 
-/// Desktop duplication excludes the mouse pointer, so draw a simple arrow.
+/// `place` answer for "Windows is not showing a pointer anywhere".
+const POINTER_HIDDEN: u8 = 5;
+
+/// Where the desktop's pointer is, relative to the monitor at
+/// `origin..origin + size`.
+///
+/// Three answers, because a viewer needs three different things from them:
+/// on this screen (draw at the position), on a neighbouring one (pin
+/// something to that edge, so the pointer is seen to *leave* rather than
+/// blink out), and not shown at all - the lock screen, a UAC prompt,
+/// full-screen video (draw nothing).
+///
+/// A hidden pointer counts as hidden even when its last position was on this
+/// screen: Windows keeps the coordinates it had when it blanked the arrow.
+fn place(cursor: (i32, i32, bool), origin: (i32, i32), size: (i32, i32)) -> u8 {
+    let (x, y, visible) = cursor;
+    if !visible || size.0 <= 0 || size.1 <= 0 {
+        return POINTER_HIDDEN;
+    }
+    let (l, t) = origin;
+    let (r, b) = (l + size.0, t + size.1);
+    if x >= l && y >= t && x < r && y < b {
+        return away::HERE;
+    }
+    // The edge it is furthest past wins. A pointer that left through a corner
+    // overshoots two of them; reporting the larger keeps the answer stable
+    // while it moves along the boundary and matches where a viewer would pin
+    // the arrow.
+    [
+        (away::LEFT, l - x),
+        (away::RIGHT, x - (r - 1)),
+        (away::ABOVE, t - y),
+        (away::BELOW, y - (b - 1)),
+    ]
+    .into_iter()
+    .max_by_key(|(_, over)| *over)
+    .map(|(side, _)| side)
+    .unwrap_or(away::HERE)
+}
+
+/// One word for a `place` answer, for the log lines.
+fn describe(spot: u8) -> &'static str {
+    match spot {
+        away::LEFT => "on the screen to the left",
+        away::RIGHT => "on the screen to the right",
+        away::ABOVE => "on the screen above",
+        away::BELOW => "on the screen below",
+        POINTER_HIDDEN => "not shown",
+        _ => "on this monitor",
+    }
+}
+
+/// Desktop duplication excludes the mouse pointer, so draw it in.
 /// Frames reach this point already turned into the desktop orientation, so the
-/// arrow simply points up in the picture the tablet shows.
-fn draw_cursor(frame: &mut Frame, x: i32, y: i32) {
-    const SHAPE: [&str; 16] = [
-        "X...........",
-        "XX..........",
-        "XOX.........",
-        "XOOX........",
-        "XOOOX.......",
-        "XOOOOX......",
-        "XOOOOOX.....",
-        "XOOOOOOX....",
-        "XOOOOOOOX...",
-        "XOOOOOOOOX..",
-        "XOOOOOXXXXX.",
-        "XOOXOOX.....",
-        "XOX.XOOX....",
-        "XX..XOOX....",
-        "X....XOOX...",
-        ".....XXX....",
-    ];
+/// sprite simply goes down in the picture the tablet shows.
+///
+/// `x`/`y` are the hotspot, exactly as the desktop reports them, and the sprite
+/// is blended over the desktop with its own alpha. The GPU path composites the
+/// same bitmap as a video-processor stream; one definition keeps the two
+/// identical.
+fn draw_cursor(frame: &mut Frame, sprite: &CursorSprite, x: i32, y: i32) {
     let (fw, fh) = (frame.width as i32, frame.height as i32);
-    for (dy, line) in SHAPE.iter().enumerate() {
-        for (dx, c) in line.bytes().enumerate() {
-            let (px, py) = (x + dx as i32, y + dy as i32);
-            if px < 0 || py < 0 || px >= fw || py >= fh {
+    let (sw, sh) = (sprite.width as i32, sprite.height as i32);
+    let left = x - sprite.hot_x as i32;
+    let top = y - sprite.hot_y as i32;
+    for sy in 0..sh {
+        let py = top + sy;
+        if py < 0 || py >= fh {
+            continue;
+        }
+        for sx in 0..sw {
+            let px = left + sx;
+            if px < 0 || px >= fw {
                 continue;
             }
-            let color = match c {
-                b'X' => [0, 0, 0, 255],
-                b'O' => [255, 255, 255, 255],
-                _ => continue,
-            };
-            let i = ((py * fw + px) * 4) as usize;
-            frame.bgra[i..i + 4].copy_from_slice(&color);
+            let si = ((sy * sw + sx) * 4) as usize;
+            let src = &sprite.bgra[si..si + 4];
+            let a = src[3] as u32;
+            if a == 0 {
+                continue;
+            }
+            let di = ((py * fw + px) * 4) as usize;
+            if a == 255 {
+                frame.bgra[di..di + 4].copy_from_slice(src);
+            } else {
+                // Straight alpha over the desktop. A colour cursor with soft
+                // edges (a themed one, or a 3D app's) has plenty of these.
+                for c in 0..3 {
+                    let dst = frame.bgra[di + c] as u32;
+                    frame.bgra[di + c] = ((src[c] as u32 * a + dst * (255 - a)) / 255) as u8;
+                }
+                frame.bgra[di + 3] = 255;
+            }
         }
+    }
+}
+
+/// Turns the shape DXGI handed over into a BGRA bitmap ready to composite.
+///
+/// Returns `None` for an empty or absurd shape, so a driver bug leaves the
+/// previous pointer in place instead of painting garbage.
+fn pointer_sprite(
+    buf: &[u8],
+    info: &DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+    serial: u64,
+) -> Option<CursorSprite> {
+    let (width, height) = (info.Width as usize, info.Height as usize);
+    if width == 0 || height == 0 || width > 512 || height > 512 {
+        return None;
+    }
+    let pitch = info.Pitch as usize;
+
+    if info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32 {
+        if pitch < width * 4 || buf.len() < pitch * height {
+            return None;
+        }
+        let mut bgra = vec![0u8; width * height * 4];
+        for y in 0..height {
+            let row = &buf[y * pitch..y * pitch + width * 4];
+            bgra[y * width * 4..(y + 1) * width * 4].copy_from_slice(row);
+        }
+        // A colour cursor is BGRA with straight alpha; a very old one carries
+        // no alpha at all and would come out invisible, so treat "no pixel is
+        // opaque" as "every pixel is".
+        if bgra.chunks_exact(4).all(|p| p[3] == 0) {
+            for p in bgra.chunks_exact_mut(4) {
+                p[3] = 255;
+            }
+        }
+        return Some(CursorSprite {
+            width: width as u32,
+            height: height as u32,
+            hot_x: info.HotSpot.x.max(0) as u32,
+            hot_y: info.HotSpot.y.max(0) as u32,
+            bgra: Arc::new(bgra),
+            serial,
+        });
+    }
+
+    if info.Type == DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32 {
+        if pitch < width * 4 || buf.len() < pitch * height {
+            return None;
+        }
+        let mut bgra = vec![0u8; width * height * 4];
+        for y in 0..height {
+            for x in 0..width {
+                let si = y * pitch + x * 4;
+                let di = (y * width + x) * 4;
+                let pixel = &buf[si..si + 4];
+                match pixel[3] {
+                    // Alpha 0 means "copy these pixels as they are".
+                    0 => {
+                        bgra[di..di + 3].copy_from_slice(&pixel[..3]);
+                        bgra[di + 3] = 255;
+                    }
+                    // Alpha 0xFF means "invert the screen here". A single
+                    // alpha-blended stream cannot invert, so this becomes white
+                    // - the same approximation the monochrome path makes.
+                    _ => bgra[di..di + 4].copy_from_slice(&[255, 255, 255, 255]),
+                }
+            }
+        }
+        return Some(CursorSprite {
+            width: width as u32,
+            height: height as u32,
+            hot_x: info.HotSpot.x.max(0) as u32,
+            hot_y: info.HotSpot.y.max(0) as u32,
+            bgra: Arc::new(bgra),
+            serial,
+        });
+    }
+
+    if info.Type != DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32 {
+        return None;
+    }
+    // Monochrome: the buffer holds two masks, AND on top and XOR below, each
+    // `height / 2` rows tall at one bit per pixel.
+    let height = height / 2;
+    if height == 0 || pitch == 0 || buf.len() < pitch * height * 2 {
+        return None;
+    }
+    let mut bgra = vec![0u8; width * height * 4];
+    let bit = |row: &[u8], x: usize| -> bool { row[x / 8] >> (7 - (x % 8)) & 1 == 1 };
+    for y in 0..height {
+        let and_row = &buf[y * pitch..(y + 1) * pitch];
+        let xor_row = &buf[(height + y) * pitch..(height + y + 1) * pitch];
+        for x in 0..width {
+            let di = (y * width + x) * 4;
+            let pixel = match (bit(and_row, x), bit(xor_row, x)) {
+                // Both clear: the cursor's own black outline.
+                (false, false) => [0, 0, 0, 255],
+                // White, and "invert the screen" - white is the readable
+                // approximation of an inversion (v0.5.8).
+                (false, true) | (true, true) => [255, 255, 255, 255],
+                // AND set, XOR clear: the desktop shows through.
+                (true, false) => [0, 0, 0, 0],
+            };
+            bgra[di..di + 4].copy_from_slice(&pixel);
+        }
+    }
+    Some(CursorSprite {
+        width: width as u32,
+        height: height as u32,
+        hot_x: info.HotSpot.x.max(0) as u32,
+        hot_y: info.HotSpot.y.max(0) as u32,
+        bgra: Arc::new(bgra),
+        serial,
+    })
+}
+
+/// A GDI-read cursor (`CursorImage` is RGBA for the wire format) as a sprite.
+fn sprite_from_image(image: &CursorImage, serial: u64) -> CursorSprite {
+    let mut bgra = image.rgba.clone();
+    for p in bgra.chunks_exact_mut(4) {
+        p.swap(0, 2);
+    }
+    CursorSprite {
+        width: image.width,
+        height: image.height,
+        hot_x: image.hot_x,
+        hot_y: image.hot_y,
+        bgra: Arc::new(bgra),
+        serial,
     }
 }
 
@@ -1731,6 +2317,7 @@ fn rotate_frame(frame: Frame, rotation: u32) -> Frame {
         width: dw as u32,
         height: dh as u32,
         bgra: out,
+        gpu: None,
     }
 }
 
@@ -1746,10 +2333,13 @@ struct MouseInput {
     scroll_carry: (f32, f32),
     /// True after InitializeTouchInjection succeeded.
     touch_ready: bool,
-    /// Set when injection failed; all touch then maps to mouse again.
-    touch_broken: bool,
-    /// Monotonic frame id for pointer info.
-    /// Consecutive injection failures before we give up on touch.
+    /// Set when injection keeps failing; touch maps to mouse until the
+    /// cooldown expires, then native injection is tried again. Permanent
+    /// fallback here is wrong: a single bad touch sequence (a stray UP or a
+    /// reconnect) can trip 32 failures in a row, and the rest of the session
+    /// then scrolls like a mouse drag instead of a finger.
+    touch_broken_until: Option<Instant>,
+    /// Consecutive injection failures before we cool down on touch.
     touch_fails: u32,
     /// App contact id → injection slot (0..TOUCH_SLOTS). Android's pointer
     /// ids are arbitrary ints; InjectTouchInput only accepts ids below the
@@ -1833,16 +2423,26 @@ impl MouseInput {
     /// with inertia, lists pan, two fingers pinch. Falls back to mouse
     /// emulation when the session refuses touch injection.
     fn touch_input(&mut self, t: Touch) {
-        if self.touch_broken {
-            self.touch_as_mouse(t);
-            return;
+        // A cooldown, never a permanent fallback: retry native touch after a
+        // pause so one bad burst doesn't cost the whole session its scrolling.
+        if let Some(until) = self.touch_broken_until {
+            if Instant::now() < until {
+                self.touch_as_mouse(t);
+                return;
+            }
+            // Cooldown over: drop the stale contact map and start clean.
+            self.touch_broken_until = None;
+            self.touch_fails = 0;
+            self.touch_ready = false;
+            self.touch_map.clear();
+            log::info!("retrying native touch injection after cooldown");
         }
         if !self.touch_ready {
             match unsafe { InitializeTouchInjection(TOUCH_SLOTS, TOUCH_FEEDBACK_NONE) } {
                 Ok(()) => self.touch_ready = true,
                 Err(e) => {
                     log::warn!("touch injection unavailable ({e}); using mouse emulation");
-                    self.touch_broken = true;
+                    self.touch_broken_until = Some(Instant::now() + Duration::from_secs(2));
                     self.touch_as_mouse(t);
                     return;
                 }
@@ -1917,9 +2517,11 @@ impl MouseInput {
             log::debug!("InjectTouchInput failed: {e}");
             self.touch_fails += 1;
             if self.touch_fails >= 32 {
-                self.touch_broken = true;
+                self.touch_broken_until = Some(Instant::now() + Duration::from_secs(2));
                 self.touch_map.clear();
-                log::warn!("touch injection keeps failing; falling back to mouse emulation");
+                log::warn!(
+                    "touch injection keeps failing; using mouse emulation for 2s, then retrying"
+                );
             }
         } else {
             self.touch_fails = 0;
@@ -2051,7 +2653,13 @@ fn keysym_to_vk(keysym: u32) -> Option<u16> {
 
 #[cfg(test)]
 mod tests {
-    use super::compose_cursor_rgba;
+    use super::{compose_cursor_rgba, draw_cursor, pointer_sprite, Frame};
+    use super::{
+        DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+        DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR,
+        DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME, POINT,
+    };
+    use std::sync::Arc;
 
     fn set_bit(mask: &mut [u8], stride: i32, x: i32, y: i32, on: bool) {
         let idx = (y * stride + x / 8) as usize;
@@ -2126,5 +2734,186 @@ mod tests {
         assert_eq!(px(2, 1), [0, 0, 0, 0], "right neighbour got a black outline");
         assert_eq!(px(1, 0), [0, 0, 0, 0], "top neighbour got a black outline");
         assert_eq!(px(1, 2), [0, 0, 0, 0], "bottom neighbour got a black outline");
+    }
+
+    fn shape_info(
+        kind: u32,
+        w: u32,
+        h: u32,
+        pitch: u32,
+        hot: (i32, i32),
+    ) -> DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+        DXGI_OUTDUPL_POINTER_SHAPE_INFO {
+            Type: kind,
+            Width: w,
+            Height: h,
+            Pitch: pitch,
+            HotSpot: POINT { x: hot.0, y: hot.1 },
+        }
+    }
+
+    /// 彩色光标（DXGI 的 COLOR 类型）本身就是 BGRA + alpha，一字节都不该改。
+    #[test]
+    fn dxgi_colour_shape_is_taken_as_is() {
+        let buf = vec![10, 20, 30, 255, 40, 50, 60, 128];
+        let info = shape_info(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32, 2, 1, 8, (1, 0));
+        let sprite = pointer_sprite(&buf, &info, 7).expect("shape");
+        assert_eq!((sprite.width, sprite.height), (2, 1));
+        assert_eq!((sprite.hot_x, sprite.hot_y), (1, 0));
+        assert_eq!(sprite.serial, 7);
+        assert_eq!(&sprite.bgra[..], &buf[..], "pixels must survive untouched");
+    }
+
+    /// 没有 alpha 的老式彩色光标整块是透明的，得当成不透明，否则指针消失。
+    #[test]
+    fn dxgi_colour_shape_without_alpha_becomes_opaque() {
+        let buf = vec![10, 20, 30, 0, 40, 50, 60, 0];
+        let info = shape_info(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32, 2, 1, 8, (0, 0));
+        let sprite = pointer_sprite(&buf, &info, 1).expect("shape");
+        assert!(sprite.bgra.chunks_exact(4).all(|p| p[3] == 255));
+    }
+
+    /// MASKED_COLOR：alpha 0 = 原样不透明，alpha 0xFF = 反色（这里近似成白）。
+    #[test]
+    fn dxgi_masked_colour_shape_maps_alpha() {
+        let buf = vec![10, 20, 30, 0, 10, 20, 30, 255];
+        let info = shape_info(
+            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32,
+            2,
+            1,
+            8,
+            (0, 0),
+        );
+        let sprite = pointer_sprite(&buf, &info, 1).expect("shape");
+        assert_eq!(&sprite.bgra[0..4], &[10, 20, 30, 255]);
+        assert_eq!(&sprite.bgra[4..8], &[255, 255, 255, 255]);
+    }
+
+    /// 单色光标：AND 在上、XOR 在下，`Height` 是可见高度的两倍。
+    #[test]
+    fn dxgi_monochrome_shape_maps_masks() {
+        let mut buf = vec![0u8; 4]; // pitch 1, 2 visible rows
+        buf[0] = 0b0000_0000; // AND row 0: clear everywhere
+        buf[2] = 0b1000_0001; // XOR row 0: both ends set -> white
+        let info = shape_info(
+            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32,
+            8,
+            4,
+            1,
+            (0, 0),
+        );
+        let sprite = pointer_sprite(&buf, &info, 1).expect("shape");
+        assert_eq!((sprite.width, sprite.height), (8, 2), "Height must halve");
+        assert_eq!(&sprite.bgra[0..4], &[255, 255, 255, 255]);
+        assert_eq!(&sprite.bgra[4..8], &[0, 0, 0, 255]);
+        assert_eq!(&sprite.bgra[28..32], &[255, 255, 255, 255]);
+    }
+
+    /// AND=1 / XOR=0 的位置露出桌面：alpha 必须是 0，不能画成黑块。
+    #[test]
+    fn dxgi_monochrome_transparent_pixels_stay_clear() {
+        let mut buf = vec![0u8; 4];
+        buf[0] = 0b1111_1111;
+        buf[1] = 0b1111_1111;
+        buf[2] = 0b0000_0000;
+        buf[3] = 0b0000_0000;
+        let info = shape_info(
+            DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32,
+            8,
+            4,
+            1,
+            (0, 0),
+        );
+        let sprite = pointer_sprite(&buf, &info, 1).expect("shape");
+        assert!(sprite.bgra.chunks_exact(4).all(|p| p[3] == 0));
+    }
+
+    /// 空/超大的形状要拒绝，好让上一帧的指针留着而不是画出垃圾。
+    #[test]
+    fn dxgi_rejects_unusable_shapes() {
+        let info = shape_info(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32, 0, 0, 0, (0, 0));
+        assert!(pointer_sprite(&[], &info, 1).is_none());
+        let huge = shape_info(DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32, 4096, 4096, 0, (0, 0));
+        assert!(pointer_sprite(&[], &huge, 1).is_none());
+        let unknown = shape_info(99, 2, 2, 8, (0, 0));
+        assert!(pointer_sprite(&[0u8; 16], &unknown, 1).is_none());
+    }
+
+    /// CPU 合成：热点对齐位置，alpha 参与混色，透明像素不碰桌面。
+    #[test]
+    fn cpu_draw_blends_sprite_at_its_hotspot() {
+        let mut frame = Frame {
+            width: 4,
+            height: 4,
+            bgra: [0u8, 0, 255, 255].repeat(16), // solid blue
+            gpu: None,
+        };
+        let sprite = crate::backend::CursorSprite {
+            width: 3,
+            height: 1,
+            hot_x: 1,
+            hot_y: 0,
+            // white opaque, half-transparent white, fully transparent
+            bgra: Arc::new(vec![255, 255, 255, 255, 255, 255, 255, 128, 9, 9, 9, 0]),
+            serial: 1,
+        };
+        draw_cursor(&mut frame, &sprite, 2, 2);
+        let px = |x: i32, y: i32| {
+            let i = ((y * 4 + x) * 4) as usize;
+            [frame.bgra[i], frame.bgra[i + 1], frame.bgra[i + 2], frame.bgra[i + 3]]
+        };
+        // Hotspot (2,2) with hot_x 1 puts the sprite's first pixel at x=1.
+        assert_eq!(px(1, 2), [255, 255, 255, 255]);
+        // Half white over blue: red and green lift, blue stays saturated.
+        let half = px(2, 2);
+        assert!((127..=129).contains(&half[0]), "half alpha red was {}", half[0]);
+        assert!((127..=129).contains(&half[1]));
+        assert_eq!(half[2], 255);
+        // The clear pixel is never written at all.
+        assert_eq!(px(3, 2), [0, 0, 255, 255]);
+    }
+
+    /// 跨屏判定：本屏内 = HERE，越过哪条边就报哪边，指针不显示时是 HIDDEN。
+    ///
+    /// 这一条以前只有 true/false 两态，于是"指针在隔壁屏"和"没有指针"是同一个
+    /// 答案，客户端只能整支藏掉——这就是跨屏时箭头凭空消失的原因（v0.8.0）。
+    #[test]
+    fn pointer_place_names_the_side_it_left_through() {
+        use super::{describe, place, POINTER_HIDDEN};
+        use crate::backend::away;
+        let origin = (0, 0);
+        let size = (2560, 1440);
+        let on = |x, y| place((x, y, true), origin, size);
+        assert_eq!(on(0, 0), away::HERE);
+        assert_eq!(on(2559, 1439), away::HERE);
+        assert_eq!(on(2560, 700), away::RIGHT, "one pixel past the right edge");
+        assert_eq!(on(2900, 700), away::RIGHT);
+        assert_eq!(on(-1, 700), away::LEFT, "one pixel past the left edge");
+        assert_eq!(on(700, 1440), away::BELOW);
+        assert_eq!(on(700, -30), away::ABOVE);
+        // 隐藏优先于位置：锁屏时 Windows 留下的是最后那个坐标，
+        // 照位置报"在本屏"会让客户端画一个不存在的箭头。
+        assert_eq!(place((100, 100, false), origin, size), POINTER_HIDDEN);
+        assert_eq!(describe(away::RIGHT), "on the screen to the right");
+        assert_eq!(describe(POINTER_HIDDEN), "not shown");
+        // 第二块屏在主屏右边：同一个全局坐标，对副屏来说是"在左边"。
+        assert_eq!(
+            place((2900, 700, true), (2560, 0), (1280, 800)),
+            away::HERE,
+            "the second monitor sees the same pointer inside its own picture"
+        );
+        assert_eq!(place((100, 700, true), (2560, 0), (1280, 800)), away::LEFT);
+    }
+
+    /// 角落越界时按"越得最远"的那条边报，否则沿边界移动会来回跳。
+    #[test]
+    fn pointer_place_picks_the_furthest_edge() {
+        use super::place;
+        use crate::backend::away;
+        let origin = (0, 0);
+        let size = (100, 100);
+        // Below-right, but 60 past the bottom and 5 past the right.
+        assert_eq!(place((105, 160, true), origin, size), away::BELOW);
+        assert_eq!(place((160, 105, true), origin, size), away::RIGHT);
     }
 }

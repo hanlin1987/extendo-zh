@@ -87,7 +87,7 @@ const EVENT_TIMEOUT: Duration = Duration::from_secs(1);
 /// tells the user nothing about what to fix).
 static LAST_ERROR: Mutex<String> = Mutex::new(String::new());
 
-fn set_last_error(msg: impl Into<String>) {
+pub(crate) fn set_last_error(msg: impl Into<String>) {
     if let Ok(mut slot) = LAST_ERROR.lock() {
         *slot = msg.into();
     }
@@ -190,16 +190,17 @@ fn size_candidates(w: usize, h: usize) -> Vec<(usize, usize)> {
 
 impl HwEncoder {
     /// Build a hardware encoder trying the requested codecs in order.
-    /// `want` lists the codecs the client asked for, best first (HEVC, then
-    /// AV1, then H.264). H.264 is always appended as the last resort: every
-    /// viewer understands it, so the session must end on it if nothing else
-    /// works. On return the encoder's actual codec is whichever one first
-    /// produced a working MFT; read it back with [`Self::codec`].
+    /// `want` lists the codecs the client asked for, best first (H.264, then
+    /// HEVC, then AV1). H.264 is always first: its MFT emits an IDR as the
+    /// very first frame without per-sample force-keyframe, which NVIDIA's
+    /// driver ignores on HEVC/AV1 MFTs. On return the encoder's actual codec
+    /// is whichever one first produced a working MFT; read it back with
+    /// [`Self::codec`].
     pub fn new(width: u32, height: u32, fps: u32, bitrate_bps: u32, want: &[Codec]) -> Result<Self> {
         // Dedup while preserving order; H.264 is the floor.
-        // HEVC 先于 AV1：AV1 MFT 忽略 force-IDR，安卓端等不到关键帧。
+        // H264 先于 HEVC/AV1：NVIDIA 驱动忽略 HEVC/AV1 MFT 的 force-IDR。
         let mut order: Vec<Codec> = want.to_vec();
-        for c in [Codec::H265, Codec::Av1, Codec::H264] {
+        for c in [Codec::H264, Codec::H265, Codec::Av1] {
             if !order.contains(&c) {
                 order.push(c);
             }
@@ -1260,7 +1261,8 @@ mod tests {
         unsafe {
             let _ = MFStartup(MF_VERSION, MFSTARTUP_LITE);
         }
-        let list = unsafe { enum_encoders(MFT_ENUM_FLAG_HARDWARE) }.unwrap_or_default();
+        let list = unsafe { enum_encoders_for(MFVideoFormat_H264, MFT_ENUM_FLAG_HARDWARE) }
+            .unwrap_or_default();
         eprintln!("{} hardware encoder(s)", list.len());
         for (activate, name) in list {
             let transform: IMFTransform = match unsafe { activate.ActivateObject() } {
@@ -1270,13 +1272,25 @@ mod tests {
                     continue;
                 }
             };
-            match unsafe { HwEncoder::init(transform, Some(activate), name.clone(), (1280, 720), (1280, 720), 30, 4_000_000) }
+            match unsafe {
+                HwEncoder::init(
+                    transform,
+                    Some(activate),
+                    name.clone(),
+                    (1280, 720),
+                    (1280, 720),
+                    30,
+                    4_000_000,
+                    Codec::H264,
+                )
+            }
             {
                 Ok(mut enc) => {
                     let frame = Frame {
                         width: 1280,
                         height: 720,
                         bgra: vec![128u8; 1280 * 720 * 4],
+                        gpu: None,
                     };
                     match enc.encode(&frame, true) {
                         Ok(d) => eprintln!("{name}: OK, {} bytes", d.len()),
@@ -1298,7 +1312,7 @@ mod tests {
     fn idr_arrives_inside_one_gop() {
         let fps = 60u32;
         let (w, h) = (1080u32, 1728u32);
-        let mut encoder = match HwEncoder::new(w, h, fps, 9_000_000) {
+        let mut encoder = match HwEncoder::new(w, h, fps, 9_000_000, &[Codec::H264]) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("no hardware encoder on this machine ({e:#}); skipping");
@@ -1310,6 +1324,7 @@ mod tests {
             width: w,
             height: h,
             bgra: vec![0u8; (w * h * 4) as usize],
+            gpu: None,
         };
         for y in 0..h as usize {
             for x in 0..w as usize {
@@ -1338,7 +1353,7 @@ mod tests {
     }
 
     fn encode_synthetic_frames() {
-        let mut encoder = match HwEncoder::new(1280, 720, 30, 4_000_000) {
+        let mut encoder = match HwEncoder::new(1280, 720, 30, 4_000_000, &[Codec::H264]) {
             Ok(e) => e,
             Err(e) => {
                 eprintln!("no hardware encoder on this machine ({e:#}); skipping");
@@ -1350,6 +1365,7 @@ mod tests {
             width: 1280,
             height: 720,
             bgra: vec![0u8; 1280 * 720 * 4],
+            gpu: None,
         };
         let mut packets = 0usize;
         let mut bytes = 0usize;

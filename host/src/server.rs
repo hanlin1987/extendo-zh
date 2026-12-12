@@ -22,11 +22,56 @@ use crate::files;
 use crate::protocol::{self, ClientMessage};
 use crate::scale;
 use crate::state::{
-    PairingDecision, PairingRequest, SessionCommand, Shared, TrustedDevice, Viewer,
+    CodecPref, PairingDecision, PairingRequest, SessionCommand, Shared, TrustedDevice, Viewer,
 };
 use crate::tls::{self, TlsWriter};
 use crate::video_udp::VideoSender;
 use crate::{adb, discovery};
+
+/// Ask Windows for a 1 ms timer tick so `thread::sleep` in the frame pacer
+/// actually wakes near the deadline. The default ~15.6 ms granularity turns a
+/// 60 fps (16.7 ms) target into 31 ms wakes — a visible pacing stutter.
+///
+/// The Media Foundation encoder path already did this inside its own
+/// `OnceLock`, but the direct-NVENC path bypasses MF entirely and never got
+/// it. Calling it here (idempotent, once per process) covers every codec.
+/// Windows restores the default when the process exits.
+fn raise_timer_precision() {
+    #[cfg(windows)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            let _ = windows::Win32::Media::timeBeginPeriod(1);
+            log::debug!("Windows timer precision raised to 1 ms for frame pacing");
+        });
+    }
+    #[cfg(not(windows))]
+    {}
+}
+
+/// One notch above normal for the two threads that decide how the picture
+/// feels: capture, and encode+send.
+///
+/// At NORMAL a busy desktop (a build, a game, a browser tab playing video)
+/// delays both by whole frames, and the delay arrives as a stutter that no
+/// bitrate change can fix. `ABOVE_NORMAL` is deliberately not `HIGH`: it wins
+/// the scheduling race against background work while everything the user is
+/// actually looking at keeps running normally - a streaming tool that starves
+/// the desktop it shows would be its own problem.
+#[cfg(windows)]
+pub(crate) fn raise_thread_priority(what: &str) {
+    use windows::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+    };
+    unsafe {
+        if let Err(e) = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL) {
+            log::debug!("could not raise the {what} thread above normal: {e}");
+        }
+    }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn raise_thread_priority(_what: &str) {}
 
 /// IPv4-mapped IPv6 (dual-stack sockets) compares equal to plain IPv4.
 fn normalize_ip(ip: IpAddr) -> IpAddr {
@@ -528,6 +573,9 @@ fn serve(
     identity: &tls::Identity,
     session: u64,
 ) -> Result<()> {
+    // Fine timer ticks for the pacer regardless of which encoder wins (MF,
+    // NVENC or software). Idempotent across sessions.
+    raise_timer_precision();
     // Keep a handle from the moment the connection is accepted. A replacement
     // viewer can always close this socket, even if the old session is stuck in
     // the TLS handshake or before its command thread exists.
@@ -1214,6 +1262,33 @@ fn hw_failure_note(hw: bool) -> String {
     }
 }
 
+/// `SMON_CODEC` 仍可用，但现在只是覆盖面板顺序的快捷方式：支持
+/// `h264` / `avc` / `hevc` / `h265` / `av1`，也支持 `av1,hevc,h264`。
+fn parse_codec_pref(text: &str) -> Option<CodecPref> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "h264" | "avc" => Some(CodecPref::H264),
+        "hevc" | "h265" => Some(CodecPref::Hevc),
+        "av1" => Some(CodecPref::Av1),
+        _ => None,
+    }
+}
+
+/// 补齐漏掉的编码并去重，保证串流线程拿到的永远是三种编码的一个排列。
+fn normalize_codec_order(order: impl IntoIterator<Item = CodecPref>) -> Vec<CodecPref> {
+    let mut out = Vec::with_capacity(CodecPref::ALL.len());
+    for c in order {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    for c in CodecPref::ALL {
+        if !out.contains(&c) {
+            out.push(c);
+        }
+    }
+    out
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_video(
     frames: &backend::FrameSlot,
@@ -1229,22 +1304,52 @@ fn stream_video(
     screens: &[ScreenDesc],
     screen: u8,
 ) -> Result<()> {
+    raise_thread_priority("video");
     let mut encoder: Option<VideoEncoder> = None;
     let mut last: Option<Frame> = None;
     let started = Instant::now();
     // Codecs this viewer can decode, read straight off its hello flags.
     // Mirrors the list built in client_loop; H.264 is always the floor.
     let want_codecs: Vec<crate::hw_encoder::Codec> = {
-        // HEVC 优先于 AV1：AV1 MFT 忽略 force-IDR，安卓端解码器永远等不到
-        // 关键帧（转圈）；HEVC MFT 的 force-IDR 正常工作。
-        let mut v = Vec::new();
-        if hello.flags & protocol::FLAG_HEVC != 0 {
-            v.push(crate::hw_encoder::Codec::H265);
+        // 面板里拖出来的顺序是默认；SMON_CODEC 仍可临时覆盖，方便不进设置
+        // 也能做 A/B。两者都只是"偏好"，不会凭空加上客户端没声明的编码。
+        let prefer = std::env::var("SMON_CODEC").unwrap_or_default();
+        let order = if prefer.trim().is_empty() {
+            normalize_codec_order(shared.settings().codec_order)
+        } else {
+            let parsed: Vec<CodecPref> = prefer
+                .split(|c: char| c == ',' || c == ' ' || c == ';')
+                .filter_map(parse_codec_pref)
+                .collect();
+            if parsed.is_empty() {
+                normalize_codec_order(shared.settings().codec_order)
+            } else {
+                normalize_codec_order(parsed)
+            }
+        };
+        let labels: Vec<&str> = order.iter().map(|c| c.label()).collect();
+        log::info!("codec preference: {}", labels.join(" > "));
+
+        let mut v = Vec::with_capacity(order.len());
+        for pref in order {
+            match pref {
+                CodecPref::H264 => v.push(crate::hw_encoder::Codec::H264),
+                CodecPref::Hevc => {
+                    if hello.flags & protocol::FLAG_HEVC != 0 {
+                        v.push(crate::hw_encoder::Codec::H265);
+                    }
+                }
+                CodecPref::Av1 => {
+                    if hello.flags & protocol::FLAG_AV1 != 0 {
+                        v.push(crate::hw_encoder::Codec::Av1);
+                    }
+                }
+            }
         }
-        if hello.flags & protocol::FLAG_AV1 != 0 {
-            v.push(crate::hw_encoder::Codec::Av1);
+        // H.264 是协议保底：老客户端可能一个增强编码都没声明。
+        if !v.contains(&crate::hw_encoder::Codec::H264) {
+            v.push(crate::hw_encoder::Codec::H264);
         }
-        v.push(crate::hw_encoder::Codec::H264);
         v
     };
     // The viewer's number is a budget on the wire. UDP video had to hold 20%
@@ -1259,6 +1364,36 @@ fn stream_video(
     // Frame pacing follows the live tunables so the viewer can slow the
     // stream down (or speed it up) without reconnecting.
     let mut next_due = Instant::now();
+    // Where the *pictures* are put on the wire, two strategies (v0.7.4):
+    //
+    //   * `fixed` - the old absolute clock: `next_due += frame_interval`, and a
+    //     picture that arrives just after a tick waits for the next one. The
+    //     wait averages half a frame (8 ms at 30 fps, 17 ms at 60) and is pure
+    //     added latency: the desktop had already changed when the loop went to
+    //     sleep.
+    //   * `capture` (default) - encode the moment a picture lands, throttled to
+    //     at most one encode per frame interval. Same average frame rate on a
+    //     moving desktop, but the phase is set by capture, so the picture that
+    //     comes out is the one that just happened.
+    //
+    // `SMON_PACE=fixed` restores the old clock for an A/B: the only thing it
+    // buys is perfectly even frame spacing, which some viewers like and which
+    // costs latency nobody can see a benefit from.
+    let pace_capture = std::env::var("SMON_PACE")
+        .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "fixed" | "clock" | "off" | "0"))
+        .unwrap_or(true);
+    // Start of the previous encode. Only used by capture pacing, as the gate
+    // that keeps a 60 Hz desktop from being encoded at 60 fps when the viewer
+    // asked for 30.
+    let mut last_encode_at: Option<Instant> = None;
+    log::info!(
+        "frame pacing: {}",
+        if pace_capture {
+            "capture-driven (SMON_PACE=fixed restores the old clock)"
+        } else {
+            "fixed clock"
+        }
+    );
     let mut enc_params: Option<(u32, u32)> = None;
     let mut stats = Stats::default();
     // TCP video (v0.3.11): an unchanged desktop must not keep the link busy.
@@ -1267,6 +1402,9 @@ fn stream_video(
     // moment they actually move the mouse.
     let tcp_video = video_udp.is_none();
     let idle_heartbeat = Duration::from_secs(1);
+    /// 采集节拍下等待一帧的最长时间：只是为了让循环能看见会话关闭和心跳，
+    /// 不是节流。真实帧间隔由上一帧编码时刻 + 目标帧率决定。
+    const CAPTURE_WAIT: Duration = Duration::from_millis(200);
     let mut last_picture_at = Instant::now();
     // While the stream runs on the software encoder, probe for a hardware one
     // now and then: NVENC sessions are transiently exhausted (a game, OBS, a
@@ -1384,8 +1522,17 @@ fn stream_video(
         //     with duplicates, and on TCP a saturated link means the writer
         //     blocks - the delay comes straight back, only now it hides in the
         //     kernel instead of the datagram queue.
-        let fresh = frames.take(frame_interval).map_err(anyhow::Error::msg)?;
-        let frame = match fresh {
+        // Capture pacing waits a *long* time for a picture (it wakes the moment
+        // one lands), so a frame is never held in the slot until the next tick.
+        // The 200 ms cap is only there so the loop notices a closed session and
+        // the idle heartbeat without help from a frame.
+        let take_wait = if pace_capture {
+            CAPTURE_WAIT
+        } else {
+            frame_interval
+        };
+        let fresh = frames.take(take_wait).map_err(anyhow::Error::msg)?;
+        let mut frame = match fresh {
             Some(f) => {
                 last_picture_at = Instant::now();
                 f
@@ -1400,6 +1547,13 @@ fn stream_video(
                     && last_picture_at.elapsed() < idle_heartbeat
                     && !keyframe.load(Ordering::Relaxed)
                 {
+                    if pace_capture {
+                        // `frames.take` already blocked for CAPTURE_WAIT, so
+                        // this loop is not spinning; sleeping again would only
+                        // push the heartbeat late.
+                        next_due = Instant::now();
+                        continue;
+                    }
                     // Nothing moved and the heartbeat is not due: skip this
                     // tick. Sleep only until the next frame or the heartbeat,
                     // whichever comes first, so a picture captured meanwhile is
@@ -1433,6 +1587,23 @@ fn stream_video(
                 }
             }
         };
+        // Capture pacing: hold the picture back only as long as the target
+        // frame rate demands, and then hand over the newest one. Without this
+        // gate a 60 Hz desktop would encode 60 frames a second for a viewer
+        // that asked for 30; with it the encoder's rate control still sees a
+        // known frame rate.
+        if pace_capture {
+            if let Some(prev) = last_encode_at {
+                let gate = prev + frame_interval;
+                let now = Instant::now();
+                if gate > now {
+                    thread::sleep(gate - now);
+                    if let Some(newer) = frames.take(Duration::ZERO).map_err(anyhow::Error::msg)? {
+                        frame = newer;
+                    }
+                }
+            }
+        }
         let t_frame = Instant::now();
         // Never send more pixels than the viewer's decoder accepts.
         let (fw, fh) = scale::fit_size(
@@ -1441,6 +1612,17 @@ fn stream_video(
             hello.width as u32,
             hello.height as u32,
         );
+        if (fw, fh) != (frame.width, frame.height) && frame.bgra.is_empty() {
+            // The picture arrived as a texture and this stream has to be
+            // scaled, which needs pixels. Ask capture for them; the loop goes
+            // back to `frames.take` at the top, so this costs one frame rather
+            // than spinning.
+            if let Some(g) = &frame.gpu {
+                g.need_pixels
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            continue;
+        }
         let frame = if (fw, fh) != (frame.width, frame.height) {
             scale::resize(&frame, fw, fh)
         } else {
@@ -1465,7 +1647,14 @@ fn stream_video(
             last_hw_probe = Instant::now();
             // Throwaway probe: rebuild only when hardware really comes up at
             // this size, so a still-exhausted NVENC costs one try per 30s.
-            if let Ok(probe) = VideoEncoder::new(frame.width, frame.height, fps, wire_to_encode(bitrate), &want_codecs) {
+            if let Ok(probe) = VideoEncoder::new(
+                frame.width,
+                frame.height,
+                fps,
+                wire_to_encode(bitrate),
+                &want_codecs,
+                frame.gpu.as_ref().map(|g| g.device.clone()),
+            ) {
                 if probe.is_hw() {
                     log::info!("a hardware encoder is available again; switching back");
                     rebuild = true;
@@ -1473,9 +1662,25 @@ fn stream_video(
             }
         }
         if rebuild {
-            let e = VideoEncoder::new(frame.width, frame.height, fps, wire_to_encode(bitrate), &want_codecs);
+            let e = VideoEncoder::new(
+                frame.width,
+                frame.height,
+                fps,
+                wire_to_encode(bitrate),
+                &want_codecs,
+                frame.gpu.as_ref().map(|g| g.device.clone()),
+            );
             let hw = e.as_ref().map(|e| e.is_hw()).unwrap_or(false);
             let e = e?;
+            // If this encoder can't take captured textures (software/MFT
+            // fallback), tell capture to read the pixels back; otherwise every
+            // frame would arrive without pixels and nothing would be encoded.
+            if !e.wants_gpu_input() {
+                if let Some(g) = &frame.gpu {
+                    g.need_pixels
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             let (w, h) = e.size();
             // The codec this stream is actually carrying - the viewer picks
             // its decoder from this byte. H.264 is the only guaranteed value;
@@ -1567,6 +1772,7 @@ fn stream_video(
             log::info!("viewer requested a keyframe; forcing an IDR on this frame");
         }
         let t_encode = Instant::now();
+        last_encode_at = Some(t_encode);
         let enc = encoder.as_mut().unwrap();
         let data = match enc.encode(&frame, want_idr) {
             Ok(d) => d,
@@ -1712,12 +1918,16 @@ fn stream_video(
         last = Some(frame);
 
         // Pace to the frame rate; newer frames overwrite older ones meanwhile.
-        next_due += frame_interval;
-        let now = Instant::now();
-        if next_due > now {
-            thread::sleep(next_due - now);
-        } else {
-            next_due = now;
+        // Capture pacing has nothing to wait for here: the next `frames.take`
+        // blocks until a picture lands, and the gate above keeps the rate.
+        if !pace_capture {
+            next_due += frame_interval;
+            let now = Instant::now();
+            if next_due > now {
+                thread::sleep(next_due - now);
+            } else {
+                next_due = now;
+            }
         }
     }
     Ok(())

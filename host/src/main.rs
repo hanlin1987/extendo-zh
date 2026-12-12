@@ -12,6 +12,8 @@ mod files;
 #[cfg(windows)]
 mod hw_encoder;
 #[cfg(windows)]
+mod gpu_convert;
+#[cfg(windows)]
 mod nvenc;
 mod gui;
 mod autostart;
@@ -47,6 +49,7 @@ Options:
       --diag               Print what pointer placement depends on (rotation) and exit
       --enc-probe          Try building the hardware encoder at several sizes and exit
       --dup-test           Try holding several duplicators on the same output and exit
+      --gpu-convert-test   Check that the GPU composites the pointer arrow into the picture, then exit
       --port <PORT>        TCP port the Android app connects to
       --mode <MODE>        extend: add a virtual monitor. mirror: show an existing monitor
       --monitor <MONITOR>  Monitor to capture: connector name on Linux (e.g. eDP-1),
@@ -69,6 +72,8 @@ struct Args {
     rotate_test: bool,
     enc_probe: bool,
     dup_test: bool,
+    gpu_convert_test: bool,
+    nv12_bench: bool,
     port: Option<u16>,
     mode: Option<Mode>,
     monitor: Option<String>,
@@ -108,7 +113,9 @@ impl Args {
                 "--diag" => args.diag = true,
                 "--rotate-test" => args.rotate_test = true,
                 "--enc-probe" => args.enc_probe = true,
+                "--nv12-bench" => args.nv12_bench = true,
                 "--dup-test" => args.dup_test = true,
+                "--gpu-convert-test" => args.gpu_convert_test = true,
                 "--no-usb" => args.no_usb = true,
                 "--no-discovery" => args.no_discovery = true,
                 "--udp-loopback" => args.udp_loopback = true,
@@ -145,7 +152,7 @@ impl Args {
 
 fn main() -> Result<()> {
     let args = Args::parse()?;
-    platform_init(args.headless || args.list || args.diag || args.enc_probe || args.dup_test);
+    platform_init(args.headless || args.list || args.diag || args.enc_probe || args.dup_test || args.nv12_bench || args.gpu_convert_test);
     logging::init();
     // Windows can be set to draw only an outline while a window is dragged;
     // the remote picture then shows nothing moving until the mouse is
@@ -184,6 +191,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    if args.nv12_bench {
+        bench_convert();
+        return Ok(());
+    }
+
     if args.dup_test {
         match backend::dup_test() {
             Some(lines) => {
@@ -193,6 +205,11 @@ fn main() -> Result<()> {
             }
             None => println!("--dup-test is only useful on Windows"),
         }
+        return Ok(());
+    }
+
+    if args.gpu_convert_test {
+        gpu_convert_test()?;
         return Ok(());
     }
 
@@ -301,6 +318,121 @@ fn run_windowed(shared: &std::sync::Arc<Shared>, mut show: bool) -> Result<()> {
     Ok(())
 }
 
+/// Hidden diagnostic (`--gpu-convert-test`): does this driver really composite
+/// the pointer arrow as a second video-processor stream, and does it keep the
+/// arrow's transparent pixels? Synthetic input, so it needs neither a desktop
+/// nor NVENC — see `gpu_convert::selftest`.
+fn gpu_convert_test() -> anyhow::Result<()> {
+    #[cfg(not(windows))]
+    println!("--gpu-convert-test is Windows only");
+    #[cfg(windows)]
+    println!("{}", crate::gpu_convert::selftest()?);
+    Ok(())
+}
+
+/// Hidden diagnostic (`--nv12-bench`): what the BGRA→NV12 conversion costs per
+/// frame at the sizes we actually stream. That number decides whether moving
+/// the conversion onto the GPU is worth the plumbing, or whether async readback
+/// is the better next step.
+fn bench_convert() {
+    use std::fmt::Write as _;
+
+    let iters = 40;
+    let mut out = String::new();
+    for (w, h) in [(1280usize, 720usize), (1920, 1080), (2560, 1600)] {
+        // A varying pattern rather than a constant fill: a uniform buffer lets
+        // the CPU pipeline run faster than real screen content ever would.
+        let bgra: Vec<u8> = (0..w * h * 4).map(|i| (i % 251) as u8).collect();
+        let mut nv12 = Vec::new();
+        // Warm up once so the one-off buffer growth isn't billed to the loop.
+        crate::encoder::bgra_to_nv12_into(&bgra, w, h, &mut nv12);
+
+        let started = std::time::Instant::now();
+        for _ in 0..iters {
+            crate::encoder::bgra_to_nv12_into(&bgra, w, h, &mut nv12);
+        }
+        let convert = started.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        // Reference point: a full-frame copy plus its allocation. That is what
+        // the encoder used to pay before the clone was removed, so the two
+        // numbers are directly comparable.
+        let started = std::time::Instant::now();
+        for _ in 0..iters {
+            std::hint::black_box(bgra.clone());
+        }
+        let copy = started.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+        let _ = writeln!(
+            out,
+            "{w}x{h}: convert {convert:.2} ms  copy {copy:.2} ms  nv12 {} KiB",
+            nv12.len() / 1024
+        );
+    }
+
+    // Full path: what the streaming loop actually pays per frame. `encode()`
+    // takes NV12 that is already converted, so the gap between the two numbers
+    // is the cost of getting BGRA into NVENC — GPU conversion when available.
+    #[cfg(windows)]
+    {
+        use std::fmt::Write as _;
+
+        let _ = writeln!(out, "\n-- streaming path (H.264) --");
+        for (w, h) in [(1280u32, 720u32), (1920, 1080), (2560, 1600)] {
+            match crate::nvenc::NvencEncoder::new(
+                w,
+                h,
+                60,
+                8_000_000,
+                crate::hw_encoder::Codec::H264,
+                None,
+            ) {
+                Ok(mut enc) => {
+                    let (ew, eh) = enc.size();
+                    let frame = crate::backend::Frame {
+                        width: ew,
+                        height: eh,
+                        bgra: vec![0x5au8; (ew * eh * 4) as usize],
+                        gpu: None,
+                    };
+                    let nv12 = vec![0x80u8; (ew * eh * 3 / 2) as usize];
+                    // Warm up both paths so first-call setup isn't measured.
+                    let _ = enc.encode_frame(&frame, true);
+                    let _ = enc.encode(&nv12, true);
+
+                    let started = std::time::Instant::now();
+                    for _ in 0..iters {
+                        let _ = enc.encode_frame(&frame, false);
+                    }
+                    let full = started.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+                    let started = std::time::Instant::now();
+                    for _ in 0..iters {
+                        let _ = enc.encode(&nv12, false);
+                    }
+                    let encode_only = started.elapsed().as_secs_f64() * 1000.0 / iters as f64;
+
+                    let _ = writeln!(
+                        out,
+                        "{ew}x{eh}: frame->h264 {full:.2} ms  encode-only {encode_only:.2} ms  gpu={}",
+                        if enc.gpu_active() { "on" } else { "off" }
+                    );
+                    let _ = writeln!(
+                        out,
+                        "{ew}x{eh}:   -> colour conversion costs {:.2} ms/frame",
+                        full - encode_only
+                    );
+                }
+                Err(e) => {
+                    let _ = writeln!(out, "{w}x{h}: encoder unavailable ({e:#})");
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::write(std::env::temp_dir().join("extendo-nv12bench.txt"), &out);
+    println!("{out}");
+}
+
 /// Hidden diagnostic (`--enc-probe`): can this machine build a hardware H.264
 /// encoder right now, and at which stream sizes?
 ///
@@ -374,6 +506,102 @@ fn probe_encoders() {
     }
     drop(held);
     let _ = std::fs::write(probe_path(), &out);
+
+    // Direct NVENC FFI probe: AV1 first, then HEVC/H.264 fallbacks. This
+    // exercises the same session path as a real stream without needing a
+    // viewer attached.
+    let _ = writeln!(out, "\n-- direct NVENC (AV1 first) --");
+    for codec in [
+        hw_encoder::Codec::Av1,
+        hw_encoder::Codec::H265,
+        hw_encoder::Codec::H264,
+    ] {
+        let name = match codec {
+            hw_encoder::Codec::H264 => "H.264",
+            hw_encoder::Codec::H265 => "H.265",
+            hw_encoder::Codec::Av1 => "AV1",
+        };
+        let started = std::time::Instant::now();
+        match crate::nvenc::NvencEncoder::new(1280, 720, 60, 3_000_000, codec, None) {
+            Ok(mut enc) => {
+                let (w, h) = enc.size();
+                let nv12 = vec![0x80u8; (w * h * 3 / 2) as usize];
+                let frame = match enc.encode(&nv12, true) {
+                    Ok(data) => {
+                        // Diagnostic: dump raw bitstream so the exact OBU /
+                        // NAL layout can be inspected (temporary, probe only).
+                        let tag = match codec {
+                            hw_encoder::Codec::Av1 => "av1",
+                            hw_encoder::Codec::H265 => "hevc",
+                            _ => "h264",
+                        };
+                        let _ = std::fs::write(
+                            std::env::temp_dir().join(format!("extendo-probe-{tag}.bin")),
+                            &data,
+                        );
+                        format!("frame {} bytes", data.len())
+                    }
+                    Err(e) => format!("encode FAIL {e:#}"),
+                };
+                // Verify the in-place rate change the streaming loop now uses
+                // on every viewer retune (a rebuild here is what caused the
+                // stutter the user saw).
+                let retune = enc.set_rate(60, 8_518_000);
+                let mut enc = enc;
+                let retune_frame = match enc.encode(&vec![0x80u8; enc.size().0 as usize * enc.size().1 as usize * 3 / 2], true) {
+                    Ok(d) => format!("{} bytes", d.len()),
+                    Err(e) => format!("FAIL {e:#}"),
+                };
+                // Exercise the GPU conversion path end to end (video-processor
+                // blit, map the registered texture, encode). The `encode()`
+                // calls above go through the CPU path and never touch it.
+                let gpu = if enc.gpu_active() {
+                    let (gw, gh) = enc.size();
+                    let frame = crate::backend::Frame {
+                        width: gw,
+                        height: gh,
+                        bgra: vec![0x5au8; (gw * gh * 4) as usize],
+                        gpu: None,
+                    };
+                    let started = std::time::Instant::now();
+                    let n = 10u32;
+                    let mut ok = 0u32;
+                    let mut bytes = 0usize;
+                    let mut err = String::new();
+                    for i in 0..n {
+                        match enc.encode_frame(&frame, i == 0) {
+                            Ok(d) => {
+                                ok += 1;
+                                bytes += d.len();
+                            }
+                            Err(e) => err = format!("{e:#}"),
+                        }
+                    }
+                    if ok == n {
+                        format!(
+                            "gpu={:.2} ms/frame ({} bytes total)",
+                            started.elapsed().as_secs_f64() * 1000.0 / n as f64,
+                            bytes
+                        )
+                    } else {
+                        format!("gpu FAIL after {ok} frames: {err}")
+                    }
+                } else {
+                    "gpu=off".to_string()
+                };
+                let _ = writeln!(
+                    out,
+                    "NVENC{name}: {} in {} ms ({frame}); retune={retune} next={retune_frame}; {gpu}",
+                    enc.name(),
+                    started.elapsed().as_millis()
+                );
+            }
+            Err(e) => {
+                let _ = writeln!(out, "NVENC{name}: FAIL {e:#}");
+            }
+        }
+        let _ = std::fs::write(probe_path(), &out);
+    }
     println!("{out}");
 }
 
