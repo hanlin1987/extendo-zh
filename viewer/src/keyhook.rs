@@ -103,8 +103,9 @@ mod imp {
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, GetMessageW, PostThreadMessageW, SetWindowsHookExW,
-        TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, WH_KEYBOARD_LL,
+        CallNextHookEx, DispatchMessageW, GetMessageW, PeekMessageW, PostThreadMessageW,
+        SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG,
+        PM_NOREMOVE, WH_KEYBOARD_LL,
         WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
 
@@ -155,6 +156,10 @@ mod imp {
         let join = std::thread::Builder::new()
             .name("keyhook".into())
             .spawn(move || unsafe {
+                // 先把线程的消息队列建起来：`PostThreadMessageW` 在队列不存在时
+                // 会直接失败，关钩子那一步就会卡在 join 上（界面跟着冻住）。
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
                 let hook = match SetWindowsHookExW(
                     WH_KEYBOARD_LL,
                     Some(callback),
@@ -170,7 +175,6 @@ mod imp {
                 };
                 let _ = tx.send(GetCurrentThreadId());
                 // 低级键盘钩子要求安装线程自己跑消息循环，否则系统不再回调。
-                let mut msg = MSG::default();
                 while GetMessageW(&mut msg, None, 0, 0).as_bool() {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
