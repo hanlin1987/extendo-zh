@@ -21,7 +21,8 @@ use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::MatchRule;
 
 use super::{
-    away, Capture, CaptureRequest, CursorImage, CursorUpdate, Frame, FrameSlot, InputSink, Mode,
+    away, note_button, note_key, Capture, CaptureRequest, CursorImage, CursorUpdate, Frame,
+    FrameSlot, InputSink, Mode,
 };
 use crate::protocol::{MouseButton, MouseEvent, Touch, TouchAction};
 
@@ -189,6 +190,9 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
         session: rd_session.clone(),
         stream: stream.to_string(),
         size,
+        keys_down: Vec::new(),
+        buttons_down: 0,
+        closed: false,
     };
     let stop = move || {
         let _ = quit_tx.send(());
@@ -272,10 +276,19 @@ struct MutterInput {
     stream: String,
     /// Current stream size in pixels, updated on format changes.
     size: Arc<AtomicU64>,
+    /// Keys / buttons still held down, so a viewer that dies mid-press doesn't
+    /// leave the host keyboard stuck (see `InputSink::release_all`).
+    keys_down: Vec<u32>,
+    buttons_down: u8,
+    /// Set once the session is over: late events must not be injected again.
+    closed: bool,
 }
 
 impl InputSink for MutterInput {
     fn touch(&mut self, t: Touch) {
+        if self.closed {
+            return;
+        }
         let (w, h) = unpack(self.size.load(Ordering::Relaxed));
         let x = t.x as f64 * w.saturating_sub(1) as f64;
         let y = t.y as f64 * h.saturating_sub(1) as f64;
@@ -323,6 +336,9 @@ impl InputSink for MutterInput {
     }
 
     fn mouse(&mut self, event: MouseEvent) {
+        if self.closed {
+            return;
+        }
         let s = self.stream.as_str();
         let result = match event {
             MouseEvent::MoveTo { x, y } => {
@@ -341,6 +357,8 @@ impl InputSink for MutterInput {
                     MouseButton::Right => 0x111,
                     MouseButton::Middle => 0x112,
                 };
+                let bit = 1 << (code - 0x110);
+                note_button(&mut self.buttons_down, bit, pressed);
                 self.notify("NotifyPointerButton", &(code, pressed))
             }
             MouseEvent::Scroll { dx, dy, finish } => {
@@ -357,8 +375,27 @@ impl InputSink for MutterInput {
     }
 
     fn key(&mut self, keysym: u32, pressed: bool) {
+        if self.closed {
+            return;
+        }
+        note_key(&mut self.keys_down, keysym, pressed);
         if let Err(e) = self.notify("NotifyKeyboardKeysym", &(keysym, pressed)) {
             log::debug!("key injection failed: {e:#}");
+        }
+    }
+
+    fn release_all(&mut self) {
+        self.closed = true;
+        for keysym in std::mem::take(&mut self.keys_down).into_iter().rev() {
+            if let Err(e) = self.notify("NotifyKeyboardKeysym", &(keysym, false)) {
+                log::debug!("key release failed: {e:#}");
+            }
+        }
+        let buttons = std::mem::take(&mut self.buttons_down);
+        for code in [0x110, 0x111, 0x112] {
+            if buttons & (1 << (code - 0x110)) != 0 {
+                let _ = self.notify("NotifyPointerButton", &(code, false));
+            }
         }
     }
 }

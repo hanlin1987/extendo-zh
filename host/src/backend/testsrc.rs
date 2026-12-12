@@ -108,4 +108,7 @@ impl InputSink for TestSink {
             log::info!("testsrc: key #{}, keysym 0x{keysym:04x}, pressed {pressed}", self.key);
         }
     }
+    fn release_all(&mut self) {
+        // Nothing to release: the test pattern never injects into the desktop.
+    }
 }

@@ -1682,6 +1682,10 @@ impl App {
 impl Drop for App {
     fn drop(&mut self) {
         crate::background::set_window(None);
+        // 退出程序时观看端可能还按着某个键（Shift/Ctrl/鼠标键）。会话线程
+        // 是游离的，进程一走就没机会补 keyup，主机会一直以为键被按住，
+        // 只剩重启能恢复。退出前统一松开（v0.8.7）。
+        self.shared.release_all_input();
     }
 }
 

@@ -55,8 +55,8 @@ use windows::Win32::System::SystemInformation::GetTickCount;
 
 use super::{parsec, vdd};
 use super::{
-    away, Capture, CaptureRequest, CursorImage, CursorShape, CursorSprite, CursorUpdate, Frame,
-    FrameSlot, GpuDevice, GpuFrame, InputSink, Mode, PointerDraw, ScreenDesc,
+    away, note_button, note_key, Capture, CaptureRequest, CursorImage, CursorShape, CursorSprite,
+    CursorUpdate, Frame, FrameSlot, GpuDevice, GpuFrame, InputSink, Mode, PointerDraw, ScreenDesc,
 };
 use crate::protocol::{MouseButton, MouseEvent, Touch, TouchAction};
 
@@ -729,6 +729,10 @@ pub fn start(req: &CaptureRequest) -> Result<Capture> {
             touch_broken_until: None,
             touch_fails: 0,
             touch_map: Vec::new(),
+            touch_pos: Vec::new(),
+            keys_down: Vec::new(),
+            buttons_down: 0,
+            closed: false,
         }))),
         // Set only when the viewer asked for the pointer as its own channel;
         // otherwise the arrow is drawn into the frames (or not shown at all).
@@ -2321,7 +2325,21 @@ struct MouseInput {
     /// ids are arbitrary ints; InjectTouchInput only accepts ids below the
     /// registered max count, so we hand out free slots ourselves.
     touch_map: Vec<(u8, u32)>,
+    /// 每个注入槽位最后一次落点；抬手指时要报坐标，Windows 不接受没有位置的 UP。
+    touch_pos: Vec<(u32, i32, i32)>,
+    /// 还按着的键（X11 keysym，按下顺序）。观看端崩溃时收不到 keyup，
+    /// 会话结束靠这张账本补 up（v0.8.7）。
+    keys_down: Vec<u32>,
+    /// 还按着的鼠标键，bit0 左 / bit1 右 / bit2 中；同样为了补 up。
+    buttons_down: u8,
+    /// 会话已收尾：迟到的报文不再注入，否则刚补的 keyup 又会被按回去。
+    closed: bool,
 }
+
+/// `buttons_down` 的三个位。
+const BTN_LEFT: u8 = 1;
+const BTN_RIGHT: u8 = 2;
+const BTN_MIDDLE: u8 = 4;
 
 /// Max simultaneous touch contacts registered with InitializeTouchInjection.
 const TOUCH_SLOTS: u32 = 10;
@@ -2411,6 +2429,7 @@ impl MouseInput {
             self.touch_fails = 0;
             self.touch_ready = false;
             self.touch_map.clear();
+            self.touch_pos.clear();
             log::info!("retrying native touch injection after cooldown");
         }
         if !self.touch_ready {
@@ -2452,6 +2471,8 @@ impl MouseInput {
                 };
                 self.touch_map.retain(|(id, _)| *id != t.id);
                 self.inject_touch(slot, px, py, POINTER_FLAG_UP, t.id == 0);
+                // 手指已经抬起，落点不用再记（inject_touch 刚才又写了一遍）。
+                self.touch_pos.retain(|(s, _, _)| *s != slot);
             }
         }
     }
@@ -2468,6 +2489,14 @@ impl MouseInput {
         let mut flags = flags;
         if primary {
             flags |= POINTER_FLAG_PRIMARY;
+        }
+        // 记下落点：会话结束时补 UP 要报坐标，而那时已经拿不到手指位置了。
+        match self.touch_pos.iter_mut().find(|(slot, _, _)| *slot == id) {
+            Some(pos) => {
+                pos.1 = px;
+                pos.2 = py;
+            }
+            None => self.touch_pos.push((id, px, py)),
         }
         // InjectTouchInput rejects contacts whose `time` is 0; give each
         // event a real millisecond timestamp so the OS can order them.
@@ -2495,6 +2524,7 @@ impl MouseInput {
             if self.touch_fails >= 32 {
                 self.touch_broken_until = Some(Instant::now() + Duration::from_secs(2));
                 self.touch_map.clear();
+                self.touch_pos.clear();
                 log::warn!(
                     "touch injection keeps failing; using mouse emulation for 2s, then retrying"
                 );
@@ -2507,10 +2537,16 @@ impl MouseInput {
 
 impl InputSink for MouseInput {
     fn touch(&mut self, t: Touch) {
+        if self.closed {
+            return;
+        }
         self.touch_input(t);
     }
 
     fn mouse(&mut self, event: MouseEvent) {
+        if self.closed {
+            return;
+        }
         match event {
             MouseEvent::MoveTo { x, y } => self.move_to(x, y, Default::default()),
             MouseEvent::MoveBy { dx, dy } => {
@@ -2522,6 +2558,12 @@ impl InputSink for MouseInput {
                 }
             }
             MouseEvent::Button { button, pressed } => {
+                let bit = match button {
+                    MouseButton::Left => BTN_LEFT,
+                    MouseButton::Right => BTN_RIGHT,
+                    MouseButton::Middle => BTN_MIDDLE,
+                };
+                note_button(&mut self.buttons_down, bit, pressed);
                 let flags = match (button, pressed) {
                     (MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
                     (MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
@@ -2551,6 +2593,51 @@ impl InputSink for MouseInput {
     }
 
     fn key(&mut self, keysym: u32, pressed: bool) {
+        if self.closed {
+            return;
+        }
+        note_key(&mut self.keys_down, keysym, pressed);
+        self.send_key(keysym, pressed);
+    }
+
+    fn release_all(&mut self) {
+        // 先把闸门关上：补 up 之后还有迟到报文进来，等于又按住一次。
+        self.closed = true;
+        // 倒序松开：后按的先放开，免得 Ctrl 还没放开就把下一个键送成了
+        // 组合键（对话框里会多弹一个快捷键出来）。
+        for keysym in std::mem::take(&mut self.keys_down).into_iter().rev() {
+            self.send_key(keysym, false);
+        }
+        let buttons = std::mem::take(&mut self.buttons_down);
+        for (bit, up) in [
+            (BTN_LEFT, MOUSEEVENTF_LEFTUP),
+            (BTN_RIGHT, MOUSEEVENTF_RIGHTUP),
+            (BTN_MIDDLE, MOUSEEVENTF_MIDDLEUP),
+        ] {
+            if buttons & bit != 0 {
+                self.send_mouse(0, 0, 0, up);
+            }
+        }
+        // 触摸模式走的是自绘的左键拖动，也要抬起来，否则回到桌面就是一路拖选。
+        if self.pressed {
+            self.pressed = false;
+            self.send_mouse(0, 0, 0, MOUSEEVENTF_LEFTUP);
+        }
+        // 真正的手指接触：不抬掉的话 Windows 认为手指一直压在屏幕上，
+        // 之后的点击全被当成拖动（只剩重启能恢复）。
+        for (slot, x, y) in std::mem::take(&mut self.touch_pos) {
+            self.inject_touch(slot, x, y, POINTER_FLAG_UP, false);
+        }
+        self.touch_map.clear();
+        self.touch_fails = 0;
+        self.touch_broken_until = None;
+    }
+}
+
+impl MouseInput {
+    /// 真正把一次按键交给 SendInput。和记账分开：补 up 时走这里，不必再动
+    /// 账本（`release_all` 已经把账本清空了）。
+    fn send_key(&self, keysym: u32, pressed: bool) {
         let up = if pressed {
             Default::default()
         } else {

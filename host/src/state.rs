@@ -451,6 +451,11 @@ pub struct Shared {
     /// learns its UDP video return address from real traffic instead of the
     /// TCP peer IP, which NATs (emulators, symmetric NAT) can rewrite.
     pub udp_video_probe: Mutex<Option<(std::net::SocketAddr, std::time::Instant)>>,
+    /// Every live session's input sink (weak: a session unregisters itself by
+    /// going away). Kept so that quitting the app can let go of a key the
+    /// viewer was still holding - session threads are detached, so the process
+    /// takes them down without running their teardown (v0.8.7).
+    pub input_sinks: Mutex<Vec<std::sync::Weak<Mutex<Box<dyn crate::backend::InputSink>>>>>,
     repaint: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
@@ -464,6 +469,38 @@ impl Shared {
 
     pub fn settings(&self) -> Settings {
         self.settings.lock().unwrap().clone()
+    }
+
+    /// Remember a session's input sink so quitting can release its keys.
+    pub fn register_input(&self, sink: &Arc<Mutex<Box<dyn crate::backend::InputSink>>>) {
+        let mut sinks = self.input_sinks.lock().unwrap();
+        // Sessions that are gone can't hold a key: drop their entries first so
+        // the list stays as long as the number of live sessions, not the
+        // number of connections since the app started.
+        sinks.retain(|w| w.strong_count() > 0);
+        sinks.push(Arc::downgrade(sink));
+    }
+
+    /// Let go of everything the viewers were holding, before the process dies.
+    ///
+    /// Session threads are detached and killed with the process, so their own
+    /// teardown never runs on quit; a key held at that moment would stay down
+    /// on the host desktop until a reboot (v0.8.7).
+    pub fn release_all_input(&self) {
+        let sinks: Vec<_> = self
+            .input_sinks
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|w| w.upgrade())
+            .collect();
+        for sink in sinks {
+            // A session that panicked while injecting poisons its lock; the
+            // release still has to happen, so take the guard back anyway.
+            sink.lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .release_all();
+        }
     }
 
     pub fn status(&self) -> MutexGuard<'_, Status> {

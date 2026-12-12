@@ -567,6 +567,43 @@ impl Out {
 /// the frame pacing loop.
 const SEND_BUFFER: usize = 48 * 1024;
 
+/// Lets go of every key and button a session was holding, when the session
+/// ends however it ends (v0.8.7).
+///
+/// A viewer that closes, crashes, loses WiFi or is killed never sends the
+/// keyup for whatever it was holding, and the injected keydown stays in the
+/// host's keyboard state: Shift means everything types in capitals, Ctrl turns
+/// every click into a shortcut, a stuck mouse button drags, a stuck finger
+/// swipes - and only a reboot clears it. Doing this in `Drop` rather than at
+/// the end of `serve` is deliberate: `serve` has many early `?` returns, and
+/// all of them must release too.
+struct ReleaseOnExit {
+    input: Arc<Mutex<Box<dyn backend::InputSink>>>,
+    /// Set by the reader thread once it stops injecting.
+    reader_done: Arc<AtomicBool>,
+}
+
+impl Drop for ReleaseOnExit {
+    fn drop(&mut self) {
+        // The reader may be holding the sink for one last event; wait for it
+        // to stop, or the release is undone by that event. The socket is
+        // already shut down at this point, so this is a handful of
+        // milliseconds - the cap only guards against a wedged thread.
+        for _ in 0..200 {
+            if self.reader_done.load(Ordering::Acquire) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        // Even a panicking session must not leave the keys down: take the lock
+        // back from the poison instead of giving up on the release.
+        self.input
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .release_all();
+    }
+}
+
 fn serve(
     stream: TcpStream,
     shared: &Arc<Shared>,
@@ -788,6 +825,15 @@ fn serve(
     let mut capture = backend::start(&req)?;
     let frames = capture.frames.clone();
     let input = capture.input.clone();
+    // 松键保险：本会话无论怎么结束（正常断开、观看端崩溃、被强杀），
+    // 都在退出时把还按着的键、鼠标键、手指放开（v0.8.7）。
+    let reader_done = Arc::new(AtomicBool::new(false));
+    let _release_on_exit = ReleaseOnExit {
+        input: input.clone(),
+        reader_done: reader_done.clone(),
+    };
+    // 登记注入点：退出程序时（会话线程来不及跑自己的收尾）靠它统一松键。
+    shared.register_input(&input);
     // Viewer's "hide the baked pointer" switch (touch mode); the reader thread
     // below flips it on MSG_CURSOR_HIDDEN.
     let cursor_hidden = capture.cursor_hidden.clone();
@@ -1001,6 +1047,7 @@ fn serve(
     {
         let keyframe = keyframe.clone();
         let closed = closed.clone();
+        let reader_done = reader_done.clone();
         let input = input.clone();
         let video_udp = video_udp.clone();
         let tune_fps = tune_fps.clone();
@@ -1092,6 +1139,8 @@ fn serve(
                     }
                 }
                 closed.store(true, Ordering::Relaxed);
+                // 注入线程到此为止：退出时的松键（ReleaseOnExit）在等这个。
+                reader_done.store(true, Ordering::Release);
             })?;
     }
 
@@ -2123,5 +2172,57 @@ mod takeover_tests {
         shared.release_session_screens(9);
         assert_eq!(shared.screen_owner(0), None);
         assert_eq!(shared.screen_owner(1), Some(8));
+    }
+}
+
+#[cfg(test)]
+mod release_on_exit_tests {
+    use super::*;
+    use crate::protocol::{MouseEvent, Touch};
+    use std::sync::atomic::AtomicUsize;
+
+    /// 只数一数 `release_all` 被调用了几次。
+    struct CountingSink(Arc<AtomicUsize>);
+
+    impl backend::InputSink for CountingSink {
+        fn touch(&mut self, _touch: Touch) {}
+        fn mouse(&mut self, _event: MouseEvent) {}
+        fn key(&mut self, _keysym: u32, _pressed: bool) {}
+        fn release_all(&mut self) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// 会话结束（任何一条返回路径）都要松开按键，且只松一次。
+    #[test]
+    fn a_finished_session_lets_go_of_its_keys() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sink: Arc<Mutex<Box<dyn backend::InputSink>>> =
+            Arc::new(Mutex::new(Box::new(CountingSink(calls.clone()))));
+        {
+            let _guard = ReleaseOnExit {
+                input: sink.clone(),
+                reader_done: Arc::new(AtomicBool::new(true)),
+            };
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    /// 读线程还没收尾时，先等一会儿再松——否则补完 up 又被最后一条迟到的
+    /// keydown 按住。这里用「不置位、超时退出」验证它不会卡死。
+    #[test]
+    fn the_wait_for_the_reader_is_bounded() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let sink: Arc<Mutex<Box<dyn backend::InputSink>>> =
+            Arc::new(Mutex::new(Box::new(CountingSink(calls.clone()))));
+        let started = std::time::Instant::now();
+        {
+            let _guard = ReleaseOnExit {
+                input: sink.clone(),
+                reader_done: Arc::new(AtomicBool::new(false)),
+            };
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
     }
 }

@@ -334,6 +334,42 @@ pub trait InputSink: Send {
     fn mouse(&mut self, event: MouseEvent);
     /// X11 keysym (text uses 0x0100_0000 + Unicode code point).
     fn key(&mut self, keysym: u32, pressed: bool);
+    /// Session teardown (v0.8.7): let go of everything still held down.
+    ///
+    /// A viewer that dies - crashed, force-quit, WiFi gone - never sends the
+    /// keyup for a key it was holding, and an injected keydown stays in the
+    /// host's keyboard state forever: Shift held means everything types in
+    /// capitals, Ctrl held means every click becomes a shortcut, and the user
+    /// has to reboot to get their keyboard back. Same for a mouse button
+    /// (drag stuck) and a touch contact (the screen thinks a finger is still
+    /// down). Called once per sink, after the last input can arrive; further
+    /// events must be ignored rather than injected.
+    fn release_all(&mut self);
+}
+
+/// Bookkeeping for [`InputSink::release_all`]: note keys down, forget them on
+/// keyup, so the host knows exactly what to let go of when a viewer vanishes.
+///
+/// An auto-repeating keydown arrives again and again while it is held; a
+/// second entry would need a second keyup to cancel, which the viewer never
+/// sends - so a repeated press is only recorded once.
+pub fn note_key(held: &mut Vec<u32>, keysym: u32, pressed: bool) {
+    if pressed {
+        if !held.contains(&keysym) {
+            held.push(keysym);
+        }
+    } else {
+        held.retain(|k| *k != keysym);
+    }
+}
+
+/// Same idea for mouse buttons, in a bitmask.
+pub fn note_button(mask: &mut u8, bit: u8, pressed: bool) {
+    if pressed {
+        *mask |= bit;
+    } else {
+        *mask &= !bit;
+    }
 }
 
 /// A running capture session. Dropping it stops capture.
@@ -530,5 +566,56 @@ impl FrameSlot {
             return Err(e);
         }
         Ok(guard.frame.take())
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::{note_button, note_key};
+
+    /// 按住不放时系统会连着发 keydown；每一条都记账的话，一次 keyup 只能
+    /// 删掉一条，会话结束时会把用户早就松开的键再补一次 up。
+    #[test]
+    fn a_held_key_is_recorded_once() {
+        let mut held = Vec::new();
+        for _ in 0..5 {
+            note_key(&mut held, 0xffe1, true); // 按住 Shift
+        }
+        assert_eq!(held, vec![0xffe1]);
+        note_key(&mut held, 0xffe1, false);
+        assert!(held.is_empty(), "松开之后不应该还留着: {held:?}");
+    }
+
+    /// 会话收尾是倒序松开的：后按的先放开，免得 Ctrl 还按着就把下一个键
+    /// 送成了组合键。
+    #[test]
+    fn release_lets_go_the_last_key_first() {
+        let mut held = Vec::new();
+        note_key(&mut held, 0xffe3, true); // Control
+        note_key(&mut held, 0x63, true); // c
+        let order: Vec<u32> = held.into_iter().rev().collect();
+        assert_eq!(order, vec![0x63, 0xffe3]);
+    }
+
+    /// 同一个键按下两次再松开一次，账本要清空（autorepeat 不能把账本越记越长）。
+    #[test]
+    fn a_released_key_never_comes_back() {
+        let mut held = Vec::new();
+        note_key(&mut held, 0x61, true);
+        note_key(&mut held, 0x61, true);
+        note_key(&mut held, 0x61, false);
+        assert!(held.is_empty());
+    }
+
+    /// 鼠标键是位图：左键按住两次只算一次，松开左键不影响右键。
+    #[test]
+    fn mouse_buttons_are_a_set_of_bits() {
+        let mut mask = 0u8;
+        note_button(&mut mask, 1, true);
+        note_button(&mut mask, 1, true);
+        note_button(&mut mask, 2, true);
+        assert_eq!(mask, 0b11);
+        note_button(&mut mask, 1, false);
+        assert_eq!(mask, 0b10, "松开左键不该把右键也清掉");
     }
 }
