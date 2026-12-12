@@ -1,6 +1,6 @@
 [package]
 name = "extendo-viewer"
-version = "0.8.4"
+version = "0.8.5"
 edition = "2021"
 description = "Extendo viewer: turn another Windows PC or laptop into an Extendo second screen"
 license = "MIT"

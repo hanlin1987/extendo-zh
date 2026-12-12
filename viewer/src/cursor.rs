@@ -42,9 +42,12 @@ pub fn fit_rect(area: Rect, native: egui::Vec2) -> Rect {
     if native.x <= 0.0 || native.y <= 0.0 {
         return area;
     }
-    let scale = (area.width() / native.x)
-        .min(area.height() / native.y)
-        .min(1.0);
+    // 等比缩放铺满：既缩小也放大。以前这里有个 `.min(1.0)` 禁止放大，结果
+    // 观看端 2K 全屏连 1K 主机时，1920x1080 的画面按原尺寸画在 2560x1440
+    // 正中、四周一圈黑边，看起来就像「全屏铺不满」。放开后小画面会等比放大
+    // 到刚好装满窗口（保持宽高比，不会拉伸变形；比例不一致时留细边）。
+    // 放大只是着色器采样，没有额外 CPU/网络开销。v0.8.5。
+    let scale = (area.width() / native.x).min(area.height() / native.y);
     Rect::from_center_size(area.center(), native * scale)
 }
 
@@ -820,6 +823,35 @@ mod tests {
         let wide = Rect::from_min_size(Pos2::ZERO, egui::vec2(1600.0, 700.0));
         let r2 = fit_rect(wide, egui::vec2(2542.0, 1351.0));
         assert!(r2.right() <= wide.right() + 0.01 && r2.left() >= wide.left() - 0.01);
+    }
+
+    /// 观看端屏幕比主机画面大时必须等比放大铺满（v0.8.5）。
+    ///
+    /// 2K 观看端全屏连 1K 主机：以前的 `.min(1.0)` 把画面锁在 1920x1080，
+    /// 画在 2560x1440 正中留一圈黑边，看起来像「全屏铺不满」。
+    #[test]
+    fn small_native_upscales_to_fill_large_viewport() {
+        let area = Rect::from_min_size(Pos2::ZERO, egui::vec2(2560.0, 1440.0));
+        let rect = fit_rect(area, egui::vec2(1920.0, 1080.0));
+
+        // 等比放大到宽、高都刚好占满，不溢出、不留边。
+        assert!(
+            (rect.width() - area.width()).abs() < 0.01
+                && (rect.height() - area.height()).abs() < 0.01,
+            "1K 画面没有放大铺满 2K 窗口：{rect:?}"
+        );
+        assert!((rect.left() - area.left()).abs() < 0.01);
+        assert!((rect.top() - area.top()).abs() < 0.01);
+
+        // 指针映射用的就是同一个放大后的矩形：画面铺满了，点击也要对得上。
+        let corner = map_pointer(rect, 1.0, 1.0);
+        assert!((corner - area.right_bottom()).length() < 0.01);
+
+        // 宽高比不一致时只按较短的边放大，保持比例不拉伸（留细边但不变形）。
+        let tall_area = Rect::from_min_size(Pos2::ZERO, egui::vec2(1440.0, 2560.0));
+        let tall_rect = fit_rect(tall_area, egui::vec2(1920.0, 1080.0));
+        assert!((tall_rect.width() - 1440.0).abs() < 0.01);
+        assert!((tall_rect.height() - 810.0).abs() < 0.01, "画面被拉伸变形了");
     }
 
     /// 画面「画出来的矩形」必须等于「指针映射用的矩形」。
