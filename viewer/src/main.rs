@@ -66,10 +66,11 @@ fn main() -> eframe::Result {
             .with_min_inner_size([440.0, 560.0]),
         ..Default::default()
     };
-    // 关垂直同步（v0.7.6）：开着时每次上屏都要等最近的屏幕刷新点，最多白等
-    // 一整个刷新周期（60 Hz 是 16.7 ms），而这块延迟是纯加法、跟网络无关。
-    // 代价是画面可能在扫描中途换页（撕裂），远程桌面这种内容基本看不出来；
-    // 想看绝对干净的画面就设 `SMON_VSYNC=1` 换回同步刷新。
+    // 垂直同步（v0.8.4 起默认开）：拖动窗口时画面大面积移动，关 vsync 会在
+    // 屏幕扫描中途换页，出现「窗口上半已经移走、下半还慢半拍」的撕裂——这是
+    // 呈现层的换页时机问题，编码/网络/解码都没有故障。开 vsync 让每次换页只在
+    // 刷新点发生，撕裂消失；代价是最多一个刷新周期（60 Hz 16.7 ms）的纯等待。
+    // 想拿这点延迟换极致响应、且不在意撕裂，就设 `SMON_VSYNC=0` 关掉。
     options.glow_options.vsync = vsync_enabled();
     eframe::run_native(
         "Extendo 客户端",
@@ -184,11 +185,11 @@ fn install_panic_hook() {
     }));
 }
 
-/// 默认关垂直同步（延迟优先），`SMON_VSYNC=1` 恢复同步刷新。
+/// 默认开垂直同步（消除拖动窗口时的画面撕裂），`SMON_VSYNC=0` 关掉换回极致延迟。
 fn vsync_enabled() -> bool {
-    matches!(
+    !matches!(
         std::env::var("SMON_VSYNC").as_deref(),
-        Ok("1") | Ok("on") | Ok("true") | Ok("yes")
+        Ok("0") | Ok("off") | Ok("false") | Ok("no")
     )
 }
 
