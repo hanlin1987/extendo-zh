@@ -53,8 +53,8 @@ pub fn fit_rect(area: Rect, native: egui::Vec2) -> Rect {
 
 /// 归一化指针坐标（相对采集帧）→ 屏幕上的点。
 ///
-/// 越界坐标压到 0..1：指针在隔壁屏时主机发来的就是这个越界值，压在边上正好
-/// 是 Windows 在屏幕最后一列只露出箭头尖的样子（v0.8.0）。
+/// 夹在 0..1：v0.8.6 起跨屏取消，主机不再发越界坐标，这里的 clamp 是
+/// 兜底（旧报文或异常值也不会把箭头画出画面）。
 pub fn map_pointer(rect: Rect, x: f32, y: f32) -> Pos2 {
     Pos2::new(
         rect.left() + x.clamp(0.0, 1.0) * rect.width(),
@@ -125,9 +125,9 @@ impl CursorRenderer {
             return;
         }
         // 主机正在拖/缩放窗口时 DWM 已经把真光标合成进画面，再画一支就是双
-        // 箭头（安卓端 0.3.31 踩过同一个坑）。但指针跑到隔壁屏时画面里根本
-        // 没有光标 —— 那正是最需要提示的一刻，所以这种情况照画（v0.8.1）。
-        if cursor.dragging && cursor.away == 0 {
+        // 箭头（安卓端 0.3.31 踩过同一个坑）。v0.8.6 起跨屏取消，没有"指针在
+        // 隔壁屏"这回事，所以拖动时一律不重复画。
+        if cursor.dragging {
             return;
         }
         // 尺寸跟屏幕走，不跟画面分辨率走：1440p 的副屏缩到窗口里显示时，
@@ -159,79 +159,16 @@ impl CursorRenderer {
 
         if let Some(shape) = cursor.shape.checked_sub(1) {
             if self.draw_vector(painter, origin, size, shape) {
-                self.draw_edge_marker(painter, rect, cursor, size);
                 return;
             }
         }
         if let Some(image) = image.as_ref() {
             if self.draw_bitmap(ctx, painter, origin, size, image) {
-                self.draw_edge_marker(painter, rect, cursor, size);
                 return;
             }
         }
         // 兜底：主机没给任何可识别的东西时，画标准箭头，总比没有指针好。
         self.draw_vector(painter, origin, size, 0);
-        self.draw_edge_marker(painter, rect, cursor, size);
-    }
-
-    /// 主机烤帧模式下的跨屏提示（v0.8.2）。
-    ///
-    /// 默认模式里箭头是主机画进视频帧的，观看端不能再画一支，否则双箭头。
-    /// 但指针跑到隔壁屏之后，这块屏的帧里**根本没有箭头** —— 用户看到的是
-    /// "指针走到边上就消失了"。这时只补一个朝外的小三角，说清楚它去哪了；
-    /// 不画箭头，避免指针回来时和帧里的那支重叠。
-    pub fn draw_away_hint(
-        &self,
-        painter: &egui::Painter,
-        rect: Rect,
-        cursor: &CursorUpdate,
-    ) {
-        if cursor.away == 0 || !cursor.visible || rect.width() < 4.0 {
-            return;
-        }
-        let size = (rect.height() / 34.0).clamp(16.0, 64.0);
-        self.draw_edge_marker(painter, rect, cursor, size);
-    }
-
-    /// 指针在隔壁屏时，在它越过去的那条边内侧画一个小三角，朝外。
-    ///
-    /// 箭头本身已经贴着边了（`map_pointer` 把越界坐标压到 0..1，和 Windows
-    /// 在屏幕最后一列只露出箭头尖是一样的），所以这里不重复表达位置，只补一句
-    /// "它没丢，在那边"——两路客户端各接一块屏时，这一句就是跨屏的全部可见证据
-    /// （v0.8.0）。
-    fn draw_edge_marker(
-        &self,
-        painter: &egui::Painter,
-        rect: Rect,
-        cursor: &CursorUpdate,
-        size: f32,
-    ) {
-        let dir = match cursor.away {
-            1 => (-1.0, 0.0),
-            2 => (1.0, 0.0),
-            3 => (0.0, -1.0),
-            4 => (0.0, 1.0),
-            _ => return,
-        };
-        let at = map_pointer(rect, cursor.x, cursor.y);
-        let d = (size * 0.5).clamp(6.0, 14.0);
-        let (dx, dy) = dir;
-        let push = |p: Pos2| {
-            Pos2::new(
-                (p.x + dx * d).clamp(rect.left() + 1.0, rect.right() - 1.0),
-                (p.y + dy * d).clamp(rect.top() + 1.0, rect.bottom() - 1.0),
-            )
-        };
-        // 三角形的尖朝画面外，底边留在画面内：贴在边上而不是压在边上。
-        let tip = push(at);
-        let base = Pos2::new(at.x - dx * d * 0.2, at.y - dy * d * 0.2);
-        let arm = Pos2::new(base.x - dy * d * 0.55, base.y + dx * d * 0.55);
-        let arm2 = Pos2::new(base.x + dy * d * 0.55, base.y - dx * d * 0.55);
-        painter.add(Shape::convex_polygon(
-            vec![tip, arm, arm2],
-            BODY,
-            Stroke::new(1.2, INK),
-        ));
     }
 
     /// 指针热点（像素）。热点是箭头的尖、I 形的中心、手形的食指尖。

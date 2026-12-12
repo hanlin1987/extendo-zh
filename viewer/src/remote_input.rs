@@ -350,17 +350,15 @@ fn command_keysym(key: Key) -> Option<u32> {
     None
 }
 
-/// 画面坐标 → 主机用的归一化坐标。
+/// 画面坐标 → 主机用的归一化坐标，恒定夹在 0..1。
 ///
-/// 没按键时和以前一样夹在 0..1，免得在本机窗口别处晃鼠标就把远端指针带跑。
-/// 按住拖动时放到 -1..2：越界值到了主机 `move_to()` 就是"跨过这条屏边"，
-/// Windows 用 `MOUSEEVENTF_VIRTUALDESK` 把指针送进相邻那块屏。范围与主机
-/// `protocol::parse_client_payload` 一致，两边一起防止离谱坐标。
-fn map_pointer(p: egui::Pos2, rect: egui::Rect, dragging: bool) -> (f32, f32) {
-    let (lo, hi) = if dragging { (-1.0, 2.0) } else { (0.0, 1.0) };
+/// v0.8.6: 跨屏指针取消（Extendo 是 Sunshine 的专用副屏），拖动窗口到边缘
+/// 就停住，不再发越界坐标让主机把指针送进相邻屏。`dragging` 保留是为了
+/// 拖动时仍能跟随指针（位置照常更新），只是不再放大坐标范围。
+fn map_pointer(p: egui::Pos2, rect: egui::Rect, _dragging: bool) -> (f32, f32) {
     (
-        ((p.x - rect.left()) / rect.width()).clamp(lo, hi),
-        ((p.y - rect.top()) / rect.height()).clamp(lo, hi),
+        ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0),
+        ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0),
     )
 }
 
@@ -368,19 +366,18 @@ fn map_pointer(p: egui::Pos2, rect: egui::Rect, dragging: bool) -> (f32, f32) {
 mod tests {
     use super::*;
 
-    /// 拖出画面右缘必须能给出 >1 的坐标，否则主机永远收不到"跨屏"指令。
-    /// 只移动不按键时仍夹在画面内，这条是防误触的边界。
+    /// 跨屏取消（v0.8.6）：拖动到画面外也夹在 0..1，指针停在边缘。
     #[test]
-    fn drag_can_push_the_pointer_past_the_frame_edge() {
+    fn drag_stays_inside_the_frame() {
         let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(200.0, 100.0));
         assert_eq!(map_pointer(egui::pos2(200.0, 100.0), rect, false), (0.5, 0.5));
         assert_eq!(map_pointer(egui::pos2(400.0, 100.0), rect, false), (1.0, 0.5));
+        // 按住拖到画面右缘/外面，坐标仍夹在 1.0，不会越界。
         let (x, y) = map_pointer(egui::pos2(400.0, 100.0), rect, true);
-        assert!((x - 1.5).abs() < 1e-6, "x={x}");
+        assert!((x - 1.0).abs() < 1e-6, "x={x}");
         assert!((y - 0.5).abs() < 1e-6, "y={y}");
-        // 左侧邻屏：负值同样要保住，并且两端都有安全上限。
-        assert_eq!(map_pointer(egui::pos2(-100.0, 50.0), rect, true).0, -1.0);
-        assert_eq!(map_pointer(egui::pos2(1000.0, 50.0), rect, true).0, 2.0);
+        assert_eq!(map_pointer(egui::pos2(-100.0, 50.0), rect, true), (0.0, 0.0));
+        assert_eq!(map_pointer(egui::pos2(1000.0, 500.0), rect, true), (1.0, 1.0));
     }
 
     #[test]

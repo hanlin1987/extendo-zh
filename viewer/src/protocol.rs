@@ -422,13 +422,16 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 //   [u8  away]                                         ← bit4，永远最后
 //
 // shape 放在最末尾是为了让不认这一位的旧客户端「读完自己认识的字节、
-// 剩下的跳过」，所以老版本不会因为一个新增字节而错位。`away` 同理排到最后
-// （v0.8.0）：主机只在指针离开本屏时才追加它。
+// 剩下的跳过」，所以老版本不会因为一个新增字节而错位。
+//
+// v0.8.6: 跨屏指针取消（Extendo 是 Sunshine 的专用副屏）。`away` 尾字节和
+// bit4 保留只为读老报文兼容——当前主机恒发 0，不再追加这个字节，也不会有
+// 越界坐标。解析照旧支持，是从旧版本平滑过渡，不是还在用这个功能。
 pub const CURSOR_FLAG_VISIBLE: u8 = 1;
 pub const CURSOR_FLAG_IMAGE: u8 = 2;
 pub const CURSOR_FLAG_DRAGGING: u8 = 4;
 pub const CURSOR_FLAG_SHAPE: u8 = 8;
-/// 指针在相邻的另一块屏上，后面跟着一个说明哪一边的字节。
+/// 历史字段：指针在相邻屏上。当前不再产生，仅为兼容旧报文保留。
 pub const CURSOR_FLAG_AWAY: u8 = 16;
 
 /// 主机发来的一张指针位图（自定义主题光标）。
@@ -445,14 +448,12 @@ pub struct CursorImage {
 /// 一次指针更新。`x`/`y` 是归一化坐标，乘上画面矩形就是窗口里的位置。
 #[derive(Debug, Clone)]
 pub struct CursorUpdate {
-    /// 归一化坐标，可以超出 0..1：指针在隔壁屏上时位置继续往外数，
-    /// 越过多少就用多少（v0.8.0）。
+    /// 归一化坐标，恒定在 0..1（v0.8.6 起跨屏取消，不再有越界值）。
     pub x: f32,
     pub y: f32,
-    /// Windows 桌面整体上有没有指针。不再等于"在本屏"，那一半看 `away`。
+    /// Windows 桌面在本屏有没有指针。
     pub visible: bool,
-    /// 指针在哪边：0 本屏、1 左、2 右、3 上、4 下。桌面只有一个指针，
-    /// 它去隔壁屏时本屏画面里就真没有箭头，客户端据此把它贴到边上。
+    /// 历史字段：指针在隔壁屏的方向。当前主机恒发 0，保留仅为兼容旧报文。
     pub away: u8,
     pub dragging: bool,
     /// 0 = 没有形状编号，用 `image` 或回退成箭头。

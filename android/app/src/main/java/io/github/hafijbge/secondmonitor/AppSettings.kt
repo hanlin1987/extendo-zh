@@ -313,14 +313,13 @@ class AppSettings(context: Context) {
         set(v) = prefs.edit().putBoolean("auto_reconnect", v).apply()
 
     /**
-     * 看哪一块屏（v0.6.0）：主屏 / 副屏 / 自动。
+     * 看哪一块屏：主屏 / 副屏 / 自动。默认副屏（v0.8.6）。
      *
-     * 一台电脑接两块屏时，笔记本选主屏、客户端选副屏，两边各看一块。
-     * 选了副屏但电脑只接了一块屏时，PC 会明确拒绝而不是悄悄给主屏——
-     * 两个人各看一块屏的时候，分错屏比连不上更难发现。
+     * Extendo 定位为 Sunshine 的副屏搭档：Sunshine 占主屏打游戏，Extendo
+     * 看副屏。电脑只接了一块屏时会自动建一块虚拟屏顶上。需要看主屏时才切。
      */
     var screen: Int
-        get() = prefs.getInt("screen", Protocol.SCREEN_AUTO)
+        get() = prefs.getInt("screen", Protocol.SCREEN_SECONDARY)
         set(v) = prefs.edit().putInt("screen", v).apply()
 
     var lastHost: String?

@@ -691,11 +691,9 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
             val ty = if (h > sh) 0f else py - hotY
             cursorView.translationX = tx
             cursorView.translationY = ty
-            // 指针在隔壁屏：主机把越界坐标照实发过来（x 可以是 1.3），压在边上
-            // 正好是 Windows 在屏幕最后一列只露出箭头尖的样子；再压暗一档，
-            // 说明"它没丢，在那边"——两路客户端各接一块屏时，这就是跨屏的全部
-            // 可见证据（v0.8.0）。
-            cursorView.alpha = if (away != 0) 0.55f else 1f
+            // v0.8.6: 跨屏指针取消（Extendo 是 Sunshine 的专用副屏）。指针离开
+            // 本屏就由主机标为隐藏，不再有"在隔壁屏"的半透明箭头和方向箭头。
+            cursorView.alpha = 1f
             cursorView.visibility = View.VISIBLE
             // 调试读数每秒更新十次就够了。以前每条 MSG_CURSOR 都改一次（实测
             // 每秒三四百条），Compose 因此一直在重组，白白和画面抢主线程
@@ -703,15 +701,8 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
             val nowMs = System.currentTimeMillis()
             if (nowMs - lastCursorStateAt >= 100) {
                 lastCursorStateAt = nowMs
-                val side = when (away) {
-                    1 -> " ←"
-                    2 -> " →"
-                    3 -> " ↑"
-                    4 -> " ↓"
-                    else -> ""
-                }
                 state.cursor.value = "有 ${"%.2f".format(x)},${"%.2f".format(y)}" +
-                    side + if (dragging) " 拖动" else ""
+                    if (dragging) " 拖动" else ""
             }
             logCursor(true, dragging, x, y, sw, sh, w, h, tx.toInt(), ty.toInt())
         }

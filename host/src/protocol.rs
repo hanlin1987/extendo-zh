@@ -356,15 +356,12 @@ pub fn write_cursor(w: &mut impl Write, c: &crate::backend::CursorUpdate) -> io:
     // bit 0: visible, bit 1: image follows, bit 2: a window drag is in
     // progress, so the frame carries a cursor too, bit 3: a shape id follows,
     // bit 4: one byte says which side of this screen the pointer is on.
-    // Viewers that predate a bit simply ignore it - and they already skip
-    // whatever they did not read, so trailing bytes stay compatible
-    // (v0.3.32, v0.3.34, v0.8.0).
     //
-    // The `away` byte travels last for the same reason the shape id does: the
-    // image block has to stay where older readers look for it. An old viewer
-    // gets a position outside 0..1 for a pointer that left this screen, which
-    // it clamps to the edge - near enough to "the pointer is over there" that
-    // the picture still makes sense.
+    // v0.8.6: the cross-screen pointer was removed (Extendo is a dedicated
+    // second screen beside Sunshine), so `away` is always 0 now: bit 4 is
+    // never set and the trailing byte is never written. The field and skip
+    // logic stay so an old packet carrying it still parses - but no current
+    // build emits it. Viewers that predate a bit simply ignore it.
     let flags = (c.visible as u8)
         | ((c.image.is_some() as u8) << 1)
         | ((c.dragging as u8) << 2)
@@ -445,9 +442,11 @@ pub enum MouseButton {
 /// Trackpad-mode input from the device.
 #[derive(Debug, Clone, Copy)]
 pub enum MouseEvent {
-    /// Absolute position in the source frame. 0..1 is on the frame; values
-    /// outside that range mean the pointer was dragged past an edge and are
-    /// mapped to the neighbouring screen by the host's virtual-desktop input.
+    /// Absolute position in the source frame, clamped to 0..1.
+    ///
+    /// v0.8.6: the cross-screen pointer was removed - the pointer stops at the
+    /// frame edge instead of crossing into a neighbouring monitor. Both ends
+    /// clamp here so an out-of-range packet can never send it off-screen.
     MoveTo {
         x: f32,
         y: f32,
@@ -550,12 +549,11 @@ fn parse_client_payload(kind: u8, p: &[u8]) -> io::Result<ClientMessage> {
         }),
         MSG_KEYFRAME => ClientMessage::KeyframeRequest,
         MSG_MOUSE if !p.is_empty() => match (p[0], p.len()) {
-            // 0..1 是本屏，越界是"指针从这条边走到隔壁屏"：PC 客户端按住
-            // 拖出画面时会发 1.0x，主机 move_to() 用 VIRTUALDESK 把它换算到
-            // 相邻屏。只把明显离谱的值挡在 -1..2（一块屏的范围）。
+            // 0..1 是本屏。v0.8.6 起跨屏指针取消，坐标夹回 0..1：拖到边缘
+            // 就停住，不再用 VIRTUALDESK 换算到相邻屏。
             (0, 9..) => ClientMessage::Mouse(MouseEvent::MoveTo {
-                x: f32_at(1).clamp(-1.0, 2.0),
-                y: f32_at(5).clamp(-1.0, 2.0),
+                x: f32_at(1).clamp(0.0, 1.0),
+                y: f32_at(5).clamp(0.0, 1.0),
             }),
             (1, 9..) => ClientMessage::Mouse(MouseEvent::MoveBy {
                 dx: f32_at(1),
@@ -667,21 +665,18 @@ mod tests {
 
     /// PC 客户端拖出画面右缘时会发 >1 的归一化坐标：主机必须保留它，
     /// `move_to()` 才能借 VIRTUALDESK 把指针送进相邻屏（v0.8.0 修复）。
+    /// 跨屏取消（v0.8.6）：拖出画面的坐标夹回 0..1，指针停在边缘。
     #[test]
-    fn mouse_move_keeps_the_overshoot_that_crosses_a_screen_edge() {
+    fn mouse_move_clamps_overshoot_to_the_frame() {
         let mut p = vec![0u8];
         p.extend_from_slice(&1.25f32.to_be_bytes());
         p.extend_from_slice(&(-0.25f32).to_be_bytes());
-        let msg = parse_client_payload(MSG_MOUSE, &p).expect("parse");
-        match msg {
-            ClientMessage::Mouse(MouseEvent::MoveTo { x, y }) => {
-                assert!((x - 1.25).abs() < 1e-6, "x={x}");
-                assert!((y + 0.25).abs() < 1e-6, "y={y}");
-            }
+        match parse_client_payload(MSG_MOUSE, &p).expect("parse") {
+            ClientMessage::Mouse(MouseEvent::MoveTo { x, y }) => assert_eq!((x, y), (1.0, 0.0)),
             _ => panic!("wrong message"),
         }
 
-        // 旧客户端的 0..1 行为逐字节不变；明显离谱的值仍被挡住。
+        // 0..1 正常值逐字节不变；离谱值也夹到边界，绝不送指针出屏。
         let mut old = vec![0u8];
         old.extend_from_slice(&0.5f32.to_be_bytes());
         old.extend_from_slice(&0.5f32.to_be_bytes());
@@ -693,7 +688,7 @@ mod tests {
         wild.extend_from_slice(&9.0f32.to_be_bytes());
         wild.extend_from_slice(&(-9.0f32).to_be_bytes());
         match parse_client_payload(MSG_MOUSE, &wild).unwrap() {
-            ClientMessage::Mouse(MouseEvent::MoveTo { x, y }) => assert_eq!((x, y), (2.0, -1.0)),
+            ClientMessage::Mouse(MouseEvent::MoveTo { x, y }) => assert_eq!((x, y), (1.0, 0.0)),
             _ => panic!("wrong message"),
         }
     }

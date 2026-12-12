@@ -1194,18 +1194,14 @@ impl Duplicator {
         } else {
             None
         };
+        // v0.8.6: cross-screen pointer removed. Coordinates stay inside 0..1
+        // and a pointer off this monitor is simply hidden - the viewer no
+        // longer gets a direction to pin an arrow to an edge.
         let update = CursorUpdate {
-            x: (self.cursor.0 - self.origin.0) as f32 / w as f32,
-            y: (self.cursor.1 - self.origin.1) as f32 / h as f32,
-            // "Shown at all" and "shown here" are two answers now: a pointer
-            // on the next screen is still worth telling the viewer about, and
-            // the position - which keeps counting past 1.0 - says how far.
+            x: ((self.cursor.0 - self.origin.0) as f32 / w as f32).clamp(0.0, 1.0),
+            y: ((self.cursor.1 - self.origin.1) as f32 / h as f32).clamp(0.0, 1.0),
             visible: spot != POINTER_HIDDEN,
-            away: if (away::LEFT..=away::BELOW).contains(&spot) {
-                spot
-            } else {
-                away::HERE
-            },
+            away: away::HERE,
             dragging: drag,
             source_width: w as u32,
             shape: vector,
@@ -2055,59 +2051,39 @@ fn crop_to_visible(
 }
 
 /// Is the pointer on the monitor occupying `origin..origin+size`?
+///
+/// v0.8.6: Extendo is a dedicated second screen (paired with Sunshine), so the
+/// cross-screen pointer was removed. A pointer that leaves this monitor is
+/// simply hidden - no direction byte, no edge marker, no overshoot coordinates.
+/// This stays a two-state question: on this screen, or not shown at all.
 fn pointer_on(cursor: (i32, i32, bool), origin: (i32, i32), size: (i32, i32)) -> bool {
-    place(cursor, origin, size) == away::HERE
+    let (x, y, visible) = cursor;
+    if !visible || size.0 <= 0 || size.1 <= 0 {
+        return false;
+    }
+    let (l, t) = origin;
+    x >= l && y >= t && x < l + size.0 && y < t + size.1
 }
 
 /// `place` answer for "Windows is not showing a pointer anywhere".
 const POINTER_HIDDEN: u8 = 5;
 
-/// Where the desktop's pointer is, relative to the monitor at
-/// `origin..origin + size`.
-///
-/// Three answers, because a viewer needs three different things from them:
-/// on this screen (draw at the position), on a neighbouring one (pin
-/// something to that edge, so the pointer is seen to *leave* rather than
-/// blink out), and not shown at all - the lock screen, a UAC prompt,
-/// full-screen video (draw nothing).
-///
-/// A hidden pointer counts as hidden even when its last position was on this
-/// screen: Windows keeps the coordinates it had when it blanked the arrow.
+/// Kept as a thin wrapper so the push path and its log share one decision.
+/// Only two answers now: HERE (draw the arrow) or POINTER_HIDDEN (draw nothing).
 fn place(cursor: (i32, i32, bool), origin: (i32, i32), size: (i32, i32)) -> u8 {
-    let (x, y, visible) = cursor;
-    if !visible || size.0 <= 0 || size.1 <= 0 {
-        return POINTER_HIDDEN;
+    if pointer_on(cursor, origin, size) {
+        away::HERE
+    } else {
+        POINTER_HIDDEN
     }
-    let (l, t) = origin;
-    let (r, b) = (l + size.0, t + size.1);
-    if x >= l && y >= t && x < r && y < b {
-        return away::HERE;
-    }
-    // The edge it is furthest past wins. A pointer that left through a corner
-    // overshoots two of them; reporting the larger keeps the answer stable
-    // while it moves along the boundary and matches where a viewer would pin
-    // the arrow.
-    [
-        (away::LEFT, l - x),
-        (away::RIGHT, x - (r - 1)),
-        (away::ABOVE, t - y),
-        (away::BELOW, y - (b - 1)),
-    ]
-    .into_iter()
-    .max_by_key(|(_, over)| *over)
-    .map(|(side, _)| side)
-    .unwrap_or(away::HERE)
 }
 
 /// One word for a `place` answer, for the log lines.
 fn describe(spot: u8) -> &'static str {
-    match spot {
-        away::LEFT => "on the screen to the left",
-        away::RIGHT => "on the screen to the right",
-        away::ABOVE => "on the screen above",
-        away::BELOW => "on the screen below",
-        POINTER_HIDDEN => "not shown",
-        _ => "on this monitor",
+    if spot == POINTER_HIDDEN {
+        "not shown"
+    } else {
+        "on this monitor"
     }
 }
 
@@ -2873,12 +2849,12 @@ mod tests {
         assert_eq!(px(3, 2), [0, 0, 255, 255]);
     }
 
-    /// 跨屏判定：本屏内 = HERE，越过哪条边就报哪边，指针不显示时是 HIDDEN。
+    /// 跨屏取消（v0.8.6）：本屏内 = HERE，走出本屏 = HIDDEN，没有方向。
     ///
-    /// 这一条以前只有 true/false 两态，于是"指针在隔壁屏"和"没有指针"是同一个
-    /// 答案，客户端只能整支藏掉——这就是跨屏时箭头凭空消失的原因（v0.8.0）。
+    /// Extendo 现在是 Sunshine 的专用副屏，指针走到边缘就停住/隐藏，不再报
+    /// "去了隔壁屏"，也不再发越界坐标和贴边提示。
     #[test]
-    fn pointer_place_names_the_side_it_left_through() {
+    fn pointer_place_is_here_or_hidden_only() {
         use super::{describe, place, POINTER_HIDDEN};
         use crate::backend::away;
         let origin = (0, 0);
@@ -2886,34 +2862,18 @@ mod tests {
         let on = |x, y| place((x, y, true), origin, size);
         assert_eq!(on(0, 0), away::HERE);
         assert_eq!(on(2559, 1439), away::HERE);
-        assert_eq!(on(2560, 700), away::RIGHT, "one pixel past the right edge");
-        assert_eq!(on(2900, 700), away::RIGHT);
-        assert_eq!(on(-1, 700), away::LEFT, "one pixel past the left edge");
-        assert_eq!(on(700, 1440), away::BELOW);
-        assert_eq!(on(700, -30), away::ABOVE);
-        // 隐藏优先于位置：锁屏时 Windows 留下的是最后那个坐标，
-        // 照位置报"在本屏"会让客户端画一个不存在的箭头。
+        // 越过任意一条边都是隐藏，不再区分方向。
+        assert_eq!(on(2560, 700), POINTER_HIDDEN);
+        assert_eq!(on(2900, 700), POINTER_HIDDEN);
+        assert_eq!(on(-1, 700), POINTER_HIDDEN);
+        assert_eq!(on(700, 1440), POINTER_HIDDEN);
+        assert_eq!(on(700, -30), POINTER_HIDDEN);
+        // Windows 隐藏箭头时留下最后坐标：锁屏也要按隐藏处理。
         assert_eq!(place((100, 100, false), origin, size), POINTER_HIDDEN);
-        assert_eq!(describe(away::RIGHT), "on the screen to the right");
+        assert_eq!(describe(away::HERE), "on this monitor");
         assert_eq!(describe(POINTER_HIDDEN), "not shown");
-        // 第二块屏在主屏右边：同一个全局坐标，对副屏来说是"在左边"。
-        assert_eq!(
-            place((2900, 700, true), (2560, 0), (1280, 800)),
-            away::HERE,
-            "the second monitor sees the same pointer inside its own picture"
-        );
-        assert_eq!(place((100, 700, true), (2560, 0), (1280, 800)), away::LEFT);
-    }
-
-    /// 角落越界时按"越得最远"的那条边报，否则沿边界移动会来回跳。
-    #[test]
-    fn pointer_place_picks_the_furthest_edge() {
-        use super::place;
-        use crate::backend::away;
-        let origin = (0, 0);
-        let size = (100, 100);
-        // Below-right, but 60 past the bottom and 5 past the right.
-        assert_eq!(place((105, 160, true), origin, size), away::BELOW);
-        assert_eq!(place((160, 105, true), origin, size), away::RIGHT);
+        // 同一个全局坐标对另一块屏仍按它自己的矩形判断，与方向无关。
+        assert_eq!(place((2900, 700, true), (2560, 0), (1280, 800)), away::HERE);
+        assert_eq!(place((100, 700, true), (2560, 0), (1280, 800)), POINTER_HIDDEN);
     }
 }

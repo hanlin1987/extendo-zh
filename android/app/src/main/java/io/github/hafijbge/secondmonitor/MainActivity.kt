@@ -822,7 +822,7 @@ private fun SettingsScreen(settings: AppSettings, onBack: () -> Unit) {
                     Spacer(Modifier.height(8.dp))
                     Text("看哪块屏")
                     Text(
-                        "两个人同时连一台电脑时，一个选主屏、另一个选副屏。电脑只接了一块屏时选「副屏」会明确报错，不会悄悄换成主屏。",
+                        "默认副屏：配合 Sunshine 使用，Sunshine 占主屏打游戏、Extendo 看副屏。电脑只接了一块屏时会自动建一块虚拟屏顶上。需要看主屏时才切「主屏」。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

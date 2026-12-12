@@ -23,7 +23,9 @@ struct SettingsStore {
 impl Default for SettingsStore {
     fn default() -> Self {
         Self {
-            wanted_screen: 0,
+            // 默认连副屏：Extendo 定位为 Sunshine 的副屏搭档——Sunshine 占主屏
+            // 打游戏，Extendo 看副屏。电脑只有一块屏时主机自动建虚拟屏顶上。
+            wanted_screen: crate::protocol::SCREEN_SECONDARY,
             quality: 0,
             custom_fps: 0,
             custom_bitrate: 0,
@@ -1956,7 +1958,7 @@ impl App {
                                 ui.add_space(4.0);
                                 ui.label(
                                     egui::RichText::new(
-                                        "两个人同时连一台电脑时，一个选主屏、另一个选副屏。电脑只接了一块屏时选「副屏」会自动建一块虚拟屏顶上。",
+                                        "默认副屏：配合 Sunshine 使用，Sunshine 占主屏打游戏、Extendo 看副屏。电脑只接了一块屏时会自动建一块虚拟屏顶上。需要看主屏时才切「主屏」。",
                                     )
                                     .size(12.0)
                                     .color(TEXT_DIM),
@@ -2212,16 +2214,9 @@ impl App {
                     ));
                     self.cursor_renderer.draw(ctx, &painter, image_rect, &cursor);
                 }
-            } else if let Some(cursor) = session.cursor.lock().ok().and_then(|c| c.clone()) {
-                // 主机烤帧模式本来不画本机指针（会双箭头）。但指针跑到隔壁屏
-                // 后这块屏的帧里没有箭头，只剩"凭空消失"——补一个朝外的小三角
-                // 说明它去哪了，不画箭头本身（v0.8.2）。
-                let painter = ctx.layer_painter(egui::LayerId::new(
-                    egui::Order::Foreground,
-                    egui::Id::new("extendo_cursor"),
-                ));
-                self.cursor_renderer.draw_away_hint(&painter, image_rect, &cursor);
             }
+            // v0.8.6: 跨屏指针取消。主机烤帧模式下观看端不再补画任何东西——
+            // 指针离开本屏就隐藏，由帧本身决定，没有贴边提示。
 
             if !got_frame {
                 egui::Area::new(egui::Id::new("waiting_first_frame"))
