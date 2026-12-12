@@ -288,6 +288,7 @@ pub enum MouseButton {
 #[derive(Debug, Clone, Copy)]
 pub enum MouseEvent {
     /// Absolute position, 0.0..=1.0 of the video.
+    /// 0..1 是本屏；按住拖出画面时允许越界，主机换算到相邻屏。
     MoveTo { x: f32, y: f32 },
     Button { button: MouseButton, pressed: bool },
     /// Scroll in host pixels.
@@ -572,5 +573,16 @@ mod tests {
         assert_eq!(read_rate(&full), Some((30, 10_000)));
         assert_eq!(read_rate(&full[..5]), None);
         assert_eq!(read_rate(&[]), None);
+    }
+
+    /// 拖出画面时发出去的越界坐标要原样上线，不能在写报文这一层被夹掉。
+    #[test]
+    fn mouse_move_does_not_clamp_overshoot() {
+        let mut buf = Vec::new();
+        write_mouse(&mut buf, MouseEvent::MoveTo { x: 1.25, y: -0.25 }).unwrap();
+        assert_eq!(buf[1..5], [0, 0, 0, 9]);
+        assert_eq!(buf[5], 0); // MoveTo kind
+        assert_eq!(f32::from_be_bytes([buf[6], buf[7], buf[8], buf[9]]), 1.25);
+        assert_eq!(f32::from_be_bytes([buf[10], buf[11], buf[12], buf[13]]), -0.25);
     }
 }

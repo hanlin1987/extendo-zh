@@ -78,9 +78,20 @@ impl RemoteInput {
             return;
         }
 
+        // 按着键拖出画面时仍然要跟：egui 在 CursorLeft 时会清掉 hover_pos，
+        // 但拖动期间 interact_pos 会留住最后一次交互位置；Windows 也会把
+        // 窗口外的移动事件继续发给按下时捕获鼠标的那个窗口。
+        let dragging = resp.is_pointer_button_down_on()
+            || resp.dragged()
+            || self.buttons.iter().any(|&b| b);
         let (pos, downs, events, alt_or_ctrl) = ctx.input(|i| {
+            let p = if dragging {
+                i.pointer.hover_pos().or_else(|| i.pointer.interact_pos())
+            } else {
+                i.pointer.hover_pos()
+            };
             (
-                i.pointer.hover_pos(),
+                p,
                 [
                     i.pointer.button_down(PointerButton::Primary),
                     i.pointer.button_down(PointerButton::Secondary),
@@ -92,15 +103,12 @@ impl RemoteInput {
         });
 
         // 指针在画面上，或者正按着拖出去（拖动要继续跟）。
-        let inside = pos.map(|p| rect.contains(p)).unwrap_or(false)
-            || resp.is_pointer_button_down_on()
-            || resp.dragged();
+        let inside = pos.map(|p| rect.contains(p)).unwrap_or(false) || dragging;
 
         // —— 位置 ——
         if let Some(p) = pos {
             if inside {
-                let nx = ((p.x - rect.left()) / rect.width()).clamp(0.0, 1.0);
-                let ny = ((p.y - rect.top()) / rect.height()).clamp(0.0, 1.0);
+                let (nx, ny) = map_pointer(p, rect, dragging);
                 let moved = match self.last_pos {
                     Some((lx, ly)) => (lx - nx).abs() > 0.0004 || (ly - ny).abs() > 0.0004,
                     None => true,
@@ -270,9 +278,38 @@ fn command_keysym(key: Key) -> Option<u32> {
     None
 }
 
+/// 画面坐标 → 主机用的归一化坐标。
+///
+/// 没按键时和以前一样夹在 0..1，免得在本机窗口别处晃鼠标就把远端指针带跑。
+/// 按住拖动时放到 -1..2：越界值到了主机 `move_to()` 就是"跨过这条屏边"，
+/// Windows 用 `MOUSEEVENTF_VIRTUALDESK` 把指针送进相邻那块屏。范围与主机
+/// `protocol::parse_client_payload` 一致，两边一起防止离谱坐标。
+fn map_pointer(p: egui::Pos2, rect: egui::Rect, dragging: bool) -> (f32, f32) {
+    let (lo, hi) = if dragging { (-1.0, 2.0) } else { (0.0, 1.0) };
+    (
+        ((p.x - rect.left()) / rect.width()).clamp(lo, hi),
+        ((p.y - rect.top()) / rect.height()).clamp(lo, hi),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 拖出画面右缘必须能给出 >1 的坐标，否则主机永远收不到"跨屏"指令。
+    /// 只移动不按键时仍夹在画面内，这条是防误触的边界。
+    #[test]
+    fn drag_can_push_the_pointer_past_the_frame_edge() {
+        let rect = egui::Rect::from_min_size(egui::pos2(100.0, 50.0), egui::vec2(200.0, 100.0));
+        assert_eq!(map_pointer(egui::pos2(200.0, 100.0), rect, false), (0.5, 0.5));
+        assert_eq!(map_pointer(egui::pos2(400.0, 100.0), rect, false), (1.0, 0.5));
+        let (x, y) = map_pointer(egui::pos2(400.0, 100.0), rect, true);
+        assert!((x - 1.5).abs() < 1e-6, "x={x}");
+        assert!((y - 0.5).abs() < 1e-6, "y={y}");
+        // 左侧邻屏：负值同样要保住，并且两端都有安全上限。
+        assert_eq!(map_pointer(egui::pos2(-100.0, 50.0), rect, true).0, -1.0);
+        assert_eq!(map_pointer(egui::pos2(1000.0, 50.0), rect, true).0, 2.0);
+    }
 
     #[test]
     fn printable_chars_match_the_android_table() {
