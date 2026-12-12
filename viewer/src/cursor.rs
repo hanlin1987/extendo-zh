@@ -48,7 +48,10 @@ pub fn fit_rect(area: Rect, native: egui::Vec2) -> Rect {
     Rect::from_center_size(area.center(), native * scale)
 }
 
-/// 归一化指针坐标（0..1，相对采集帧）→ 屏幕上的点。
+/// 归一化指针坐标（相对采集帧）→ 屏幕上的点。
+///
+/// 越界坐标压到 0..1：指针在隔壁屏时主机发来的就是这个越界值，压在边上正好
+/// 是 Windows 在屏幕最后一列只露出箭头尖的样子（v0.8.0）。
 pub fn map_pointer(rect: Rect, x: f32, y: f32) -> Pos2 {
     Pos2::new(
         rect.left() + x.clamp(0.0, 1.0) * rect.width(),
@@ -97,10 +100,13 @@ impl CursorRenderer {
     /// 在当前画面上画指针。`rect` 是视频画面在窗口里占的矩形。
     ///
     /// 三个「不画」的情况：
-    /// * 主机说指针不在这个显示器上（桌面只有一个指针）；
+    /// * Windows 根本没在显示指针（锁屏、全屏视频、UAC）；
     /// * 正在拖动/缩放窗口 —— 这时 DWM 会把真光标合成进画面，我们再画一支
     ///   就是双箭头（安卓端 0.3.31 踩过同一个坑）；
     /// * 还没收到过任何指针报文。
+    ///
+    /// 「指针在隔壁屏」不在其中：那时位置会越过 0..1，箭头被压到边上、再补一个
+    /// 朝外的三角，于是它是"走过去了"而不是"消失了"（v0.8.0）。
     pub fn draw(
         &mut self,
         ctx: &egui::Context,
@@ -133,16 +139,60 @@ impl CursorRenderer {
 
         if let Some(shape) = cursor.shape.checked_sub(1) {
             if self.draw_vector(painter, origin, size, shape) {
+                self.draw_edge_marker(painter, rect, cursor, size);
                 return;
             }
         }
         if let Some(image) = &cursor.image {
             if self.draw_bitmap(ctx, painter, origin, size, image) {
+                self.draw_edge_marker(painter, rect, cursor, size);
                 return;
             }
         }
         // 兜底：主机没给任何可识别的东西时，画标准箭头，总比没有指针好。
         self.draw_vector(painter, origin, size, 0);
+        self.draw_edge_marker(painter, rect, cursor, size);
+    }
+
+    /// 指针在隔壁屏时，在它越过去的那条边内侧画一个小三角，朝外。
+    ///
+    /// 箭头本身已经贴着边了（`map_pointer` 把越界坐标压到 0..1，和 Windows
+    /// 在屏幕最后一列只露出箭头尖是一样的），所以这里不重复表达位置，只补一句
+    /// "它没丢，在那边"——两路客户端各接一块屏时，这一句就是跨屏的全部可见证据
+    /// （v0.8.0）。
+    fn draw_edge_marker(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        cursor: &CursorUpdate,
+        size: f32,
+    ) {
+        let dir = match cursor.away {
+            1 => (-1.0, 0.0),
+            2 => (1.0, 0.0),
+            3 => (0.0, -1.0),
+            4 => (0.0, 1.0),
+            _ => return,
+        };
+        let at = map_pointer(rect, cursor.x, cursor.y);
+        let d = (size * 0.5).clamp(6.0, 14.0);
+        let (dx, dy) = dir;
+        let push = |p: Pos2| {
+            Pos2::new(
+                (p.x + dx * d).clamp(rect.left() + 1.0, rect.right() - 1.0),
+                (p.y + dy * d).clamp(rect.top() + 1.0, rect.bottom() - 1.0),
+            )
+        };
+        // 三角形的尖朝画面外，底边留在画面内：贴在边上而不是压在边上。
+        let tip = push(at);
+        let base = Pos2::new(at.x - dx * d * 0.2, at.y - dy * d * 0.2);
+        let arm = Pos2::new(base.x - dy * d * 0.55, base.y + dx * d * 0.55);
+        let arm2 = Pos2::new(base.x + dy * d * 0.55, base.y - dx * d * 0.55);
+        painter.add(Shape::convex_polygon(
+            vec![tip, arm, arm2],
+            BODY,
+            Stroke::new(1.2, INK),
+        ));
     }
 
     /// 指针热点（像素）。热点是箭头的尖、I 形的中心、手形的食指尖。
@@ -586,8 +636,19 @@ fn inside(q: (f64, f64), a: (f64, f64), b: (f64, f64), c: (f64, f64), eps: f64) 
 mod tests {
     use super::*;
 
+    /// 多边形面积（鞋带公式），只给测试对比三角形拆分的总面积用。
+    ///
+    /// 以前这里调 `signed_area`，那个函数已经不在生产代码里了，测试因此
+    /// 一直编译不过（v0.7.5 顺手补上）。
     fn poly_area(pts: &[Pos2]) -> f32 {
-        signed_area(pts).abs()
+        let n = pts.len();
+        let mut sum = 0.0;
+        for i in 0..n {
+            let a = pts[i];
+            let b = pts[(i + 1) % n];
+            sum += a.x * b.y - b.x * a.y;
+        }
+        (sum * 0.5).abs()
     }
 
     fn mesh_area(pts: &[Pos2], tris: &[[u32; 3]]) -> f32 {

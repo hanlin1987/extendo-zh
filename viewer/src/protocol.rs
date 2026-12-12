@@ -72,6 +72,14 @@ pub const MSG_BYE: u8 = 4;
 /// Host -> viewer: another device took over the session (v0.6.5).
 pub const BYE_TAKEN_OVER: u8 = 2;
 
+/// Host -> viewer: the rate the encoder is actually running at (v0.7.5).
+///
+/// Payload: `u16` fps, `u32` kbit/s, `u16` average socket write cost in ms.
+/// The last field is the host's own congestion signal; the first two are what
+/// this viewer needs in order to answer with a sensible [`MSG_TUNE`] — echoing
+/// a bitrate it never learned would otherwise override the host's ceiling.
+pub const MSG_RATE: u8 = 17;
+
 /// Host -> viewer: the PC's own addresses, plus its computer name (v0.6.2，
 /// 主机端 v0.5.4 起提供）。
 ///
@@ -100,6 +108,8 @@ pub const MSG_KEY: u8 = 13;
 pub const MSG_UDP_VIDEO: u8 = 14;
 /// Client -> host: UDP video isn't arriving; the host falls back to TCP.
 pub const MSG_UDP_VIDEO_OFF: u8 = 15;
+/// Viewer -> host: live fps / bitrate (v0.7.5), applied to the running encoder.
+pub const MSG_TUNE: u8 = 16;
 
 /// Largest host message we accept (a video access unit).
 const MAX_HOST_PAYLOAD: u32 = 64 * 1024 * 1024;
@@ -347,6 +357,34 @@ pub fn write_udp_video_off(w: &mut impl Write) -> io::Result<()> {
     w.write_all(&[MSG_UDP_VIDEO_OFF, 0, 0, 0, 0])
 }
 
+/// Viewer -> host: live frame rate and bitrate (v0.7.5).
+///
+/// The host applies this to the running encoder without reconnecting. The
+/// viewer sends it when its decoder cannot keep up with the rate the host
+/// chose — a software H.264 decoder on a 2560×1600 stream is the common case —
+/// so the alternative is not "keep the quality", it is a TCP queue that grows
+/// without bound and a picture that runs seconds behind the mouse.
+pub fn write_tune(w: &mut impl Write, fps: u16, bitrate_kbps: u32) -> io::Result<()> {
+    let mut buf = Vec::with_capacity(11);
+    buf.push(MSG_TUNE);
+    buf.extend_from_slice(&6u32.to_be_bytes());
+    buf.extend_from_slice(&fps.to_be_bytes());
+    buf.extend_from_slice(&bitrate_kbps.to_be_bytes());
+    w.write_all(&buf)
+}
+
+/// Parses [`MSG_RATE`] into `(fps, kbit/s)`. The write-cost field is dropped:
+/// it is the host's congestion signal, not something this side can act on.
+pub fn read_rate(payload: &[u8]) -> Option<(u16, u32)> {
+    if payload.len() < 6 {
+        return None;
+    }
+    Some((
+        u16::from_be_bytes([payload[0], payload[1]]),
+        u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]]),
+    ))
+}
+
 fn float_pair(x: f32, y: f32) -> Vec<u8> {
     let mut v = Vec::with_capacity(8);
     v.extend_from_slice(&x.to_be_bytes());
@@ -379,14 +417,18 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 //   f32  y
 //   u16  source_width 显示器像素宽，只用来让客户端按物理大小选取尺寸
 //   [u16 w][u16 h][u16 hot_x][u16 hot_y][RGBA 预乘]   ← bit1
-//   [u8  shape]                                        ← bit3，永远最后
+//   [u8  shape]                                        ← bit3
+//   [u8  away]                                         ← bit4，永远最后
 //
 // shape 放在最末尾是为了让不认这一位的旧客户端「读完自己认识的字节、
-// 剩下的跳过」，所以老版本不会因为一个新增字节而错位。
+// 剩下的跳过」，所以老版本不会因为一个新增字节而错位。`away` 同理排到最后
+// （v0.8.0）：主机只在指针离开本屏时才追加它。
 pub const CURSOR_FLAG_VISIBLE: u8 = 1;
 pub const CURSOR_FLAG_IMAGE: u8 = 2;
 pub const CURSOR_FLAG_DRAGGING: u8 = 4;
 pub const CURSOR_FLAG_SHAPE: u8 = 8;
+/// 指针在相邻的另一块屏上，后面跟着一个说明哪一边的字节。
+pub const CURSOR_FLAG_AWAY: u8 = 16;
 
 /// 主机发来的一张指针位图（自定义主题光标）。
 #[derive(Debug, Clone)]
@@ -402,9 +444,15 @@ pub struct CursorImage {
 /// 一次指针更新。`x`/`y` 是归一化坐标，乘上画面矩形就是窗口里的位置。
 #[derive(Debug, Clone)]
 pub struct CursorUpdate {
+    /// 归一化坐标，可以超出 0..1：指针在隔壁屏上时位置继续往外数，
+    /// 越过多少就用多少（v0.8.0）。
     pub x: f32,
     pub y: f32,
+    /// Windows 桌面整体上有没有指针。不再等于"在本屏"，那一半看 `away`。
     pub visible: bool,
+    /// 指针在哪边：0 本屏、1 左、2 右、3 上、4 下。桌面只有一个指针，
+    /// 它去隔壁屏时本屏画面里就真没有箭头，客户端据此把它贴到边上。
+    pub away: u8,
     pub dragging: bool,
     /// 0 = 没有形状编号，用 `image` 或回退成箭头。
     pub shape: u8,
@@ -446,6 +494,13 @@ pub fn read_cursor(p: &[u8]) -> Option<CursorUpdate> {
     }
     // 形状编号在最后一位。旧式主机没有这一位，`at` 停在末尾，shape 保持 0。
     let shape = if flags & CURSOR_FLAG_SHAPE != 0 && at < p.len() {
+        at += 1;
+        p[at - 1]
+    } else {
+        0
+    };
+    // `away` 跟在形状之后，只在指针离开本屏时出现。
+    let away = if flags & CURSOR_FLAG_AWAY != 0 && at < p.len() {
         p[at]
     } else {
         0
@@ -454,9 +509,68 @@ pub fn read_cursor(p: &[u8]) -> Option<CursorUpdate> {
         x,
         y,
         visible: flags & CURSOR_FLAG_VISIBLE != 0,
+        away,
         dragging: flags & CURSOR_FLAG_DRAGGING != 0,
         shape,
         image,
     })
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 主机在指针离开本屏时，把 `away` 字节跟在形状编号后面。
+    ///
+    /// 两个性质一起验：坐标可以越过 1.0（否则"往右走多远"没法表达），
+    /// 以及多出来的那一位被读成方向而不是被当成坏报文丢掉。
+    #[test]
+    fn cursor_reads_the_side_the_pointer_left_through() {
+        let mut p = Vec::new();
+        p.push(CURSOR_FLAG_VISIBLE | CURSOR_FLAG_SHAPE | CURSOR_FLAG_AWAY);
+        p.extend_from_slice(&1.25f32.to_be_bytes());
+        p.extend_from_slice(&0.5f32.to_be_bytes());
+        p.extend_from_slice(&2560u16.to_be_bytes());
+        p.push(1); // shape: arrow
+        p.push(2); // away: right
+        let c = read_cursor(&p).expect("parse");
+        assert!((c.x - 1.25).abs() < 1e-6);
+        assert!(c.visible);
+        assert_eq!(c.away, 2);
+        assert_eq!(c.shape, 1);
+
+        // 老报文（没有 bit4）读出来 away 是 0，和以前完全一样。
+        let mut old = p.clone();
+        old[0] &= !CURSOR_FLAG_AWAY;
+        old.pop();
+        let c = read_cursor(&old).expect("parse");
+        assert_eq!(c.away, 0);
+        assert_eq!(c.shape, 1);
+    }
+
+    /// `MSG_TUNE` 必须逐字节对上主机 `read_client_message` 的读法：
+    /// kind + 4 字节大端长度 + u16 fps + u32 kbit/s。
+    #[test]
+    fn tune_message_matches_the_host_layout() {
+        let mut buf = Vec::new();
+        write_tune(&mut buf, 25, 12_000).expect("write_tune");
+        assert_eq!(buf.len(), 11);
+        assert_eq!(buf[0], MSG_TUNE);
+        assert_eq!(u32::from_be_bytes([buf[1], buf[2], buf[3], buf[4]]), 6);
+        assert_eq!(u16::from_be_bytes([buf[5], buf[6]]), 25);
+        assert_eq!(
+            u32::from_be_bytes([buf[7], buf[8], buf[9], buf[10]]),
+            12_000
+        );
+    }
+
+    /// `MSG_RATE` 的三个字段里只用前两个；截断的报文不能当 0 帧率用。
+    #[test]
+    fn rate_payload_is_read_or_rejected() {
+        let full = [0u8, 30, 0, 0, 0x27, 0x10, 0, 5];
+        assert_eq!(read_rate(&full), Some((30, 10_000)));
+        assert_eq!(read_rate(&full[..5]), None);
+        assert_eq!(read_rate(&[]), None);
+    }
+}

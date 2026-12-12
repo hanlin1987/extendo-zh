@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::io::Write;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -18,7 +18,7 @@ use crate::hosts::{AddressKind, HostAddress};
 use crate::protocol::{
     self, ClientHello, MouseEvent, ServerHello, AUTH_DENIED, AUTH_OK, AUTH_PENDING, DEFAULT_PORT,
     DISCOVERY_PORT, DISCOVERY_QUERY, DISCOVERY_REPLY, MSG_BYE, MSG_CURSOR, MSG_HOST_ADDRS,
-    MSG_RESIZE, MSG_VIDEO,
+    MSG_RATE, MSG_RESIZE, MSG_VIDEO,
 };
 use crate::tls_client;
 
@@ -295,6 +295,15 @@ pub struct Session {
     /// 指针更新计数。GUI 拿它判断「这一帧有没有新指针」，有就立刻重绘，
     /// 不用等下一个 16 ms 的轮询。
     pub cursor_seq: Arc<std::sync::atomic::AtomicU64>,
+    /// 主机自报的实际帧率 / 码率（`MSG_RATE`，v0.7.5）。读线程写，GUI 与
+    /// 自适应逻辑读：调低帧率时要把主机自己报的码率原样带回去，否则一条
+    /// `MSG_TUNE` 会把主机设的上限一起改掉。
+    pub host_fps: Arc<AtomicU32>,
+    pub host_kbps: Arc<AtomicU32>,
+    /// 解出来的帧数 / 真正上屏的帧数。差额就是"解码比显示快"的那部分：
+    /// 持续掉帧说明这条链路已经跟不上主机的帧率，读线程据此把帧率降下来。
+    pub decoded: Arc<std::sync::atomic::AtomicU64>,
+    pub shown: Arc<std::sync::atomic::AtomicU64>,
     /// Where this session is connected (for reconnects and labels).
     pub peer: String,
     pub port: u16,
@@ -387,6 +396,12 @@ pub fn probe(host: &Host) -> Result<([u8; 32], String, u16, Vec<String>)> {
 /// Establishes the session: TLS, hello, auth (waits while the host shows the
 /// pairing dialog) and the host's hello.
 pub fn connect(host: &Host, name: &str, hello: &ClientHello) -> Result<Session> {
+    // 用户这次点名要的帧率（0 = 交给主机定）。读线程用它当自适应节流的上限，
+    // 下面 `hello` 会被 server hello 遮蔽，所以先取出来。
+    let request_fps = hello.fps as u32;
+    // 硬件解码器要在会话开始前就知道画面尺寸（它按这个尺寸定输入类型），
+    // 同样得在 `hello` 被遮蔽之前取走。
+    let request_size = (hello.width as u32, hello.height as u32);
     let (stream, reached, _reached_port, _resolved) = open_tcp(host)?;
     log::debug!("会话连接建立在 {reached}");
     // v0.3.12: the same latency ceiling the Android viewer uses. Set before
@@ -530,7 +545,13 @@ pub fn connect(host: &Host, name: &str, hello: &ClientHello) -> Result<Session> 
     }
 
     // One decoder shared by whichever path delivers frames (UDP or TCP).
-    let decoder = match VideoDecoder::new() {
+    // 硬件解码器在第一次解码时才真正打开（见 `decode.rs`）：它得开在解码
+    // 线程上，Media Foundation 的对象不跨线程使用。
+    let decoder = match VideoDecoder::new(
+        request_size.0,
+        request_size.1,
+        if request_fps == 0 { 30 } else { request_fps },
+    ) {
         Ok(d) => Arc::new(std::sync::Mutex::new(d)),
         Err(e) => {
             log::error!("解码器初始化失败: {e:#}");
@@ -576,6 +597,12 @@ pub fn connect(host: &Host, name: &str, hello: &ClientHello) -> Result<Session> 
     let cursor_seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
     // 主机上报的地址表（v0.5.6 客户端）：读线程填一次，GUI 取走。
     let host_addrs: Arc<Mutex<Option<(String, Vec<(u8, String)>)>>> = Arc::new(Mutex::new(None));
+    // 主机实际跑的帧率/码率，加上解码与上屏的计数（v0.7.5）。三者都由读
+    // 线程用来判断"这条链路还跟不跟得上"。
+    let host_fps = Arc::new(AtomicU32::new(0));
+    let host_kbps = Arc::new(AtomicU32::new(0));
+    let decoded = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let shown = Arc::new(std::sync::atomic::AtomicU64::new(0));
 
     // TCP video frames are skipped only once UDP video is actually
     // flowing; until the first datagram arrives the TCP stream is the
@@ -592,9 +619,34 @@ pub fn connect(host: &Host, name: &str, hello: &ClientHello) -> Result<Session> 
         let cursor = cursor.clone();
         let cursor_seq = cursor_seq.clone();
         let addrs_slot = host_addrs.clone();
+        // 读线程要能主动说两件事：解不动了要关键帧（v0.7.5 起不再等主机
+        // 两秒的 GOP），跟不上就把帧率降下来。两个都走同一条 TLS 写通道，
+        // `TlsWriter` 自己带锁，和输入线程互不踩。
+        let mut control = writer.clone();
+        // hello 里用户要的帧率（0 = 让主机定），自适应时的上限。
+        let hello_fps = request_fps;
+        let (r_fps, r_kbps) = (host_fps.clone(), host_kbps.clone());
+        let (r_dec, r_shown) = (decoded.clone(), shown.clone());
         thread::Builder::new().name("viewer-read".into()).spawn(move || {
+            // 这条线程承担解码，是最怕被别的进程挤掉的一环（v0.7.6）。
+            crate::raise_thread_priority("viewer-read");
             read_loop(
-                reader, decoder, frame_tx, closed, bye, taken_over, alive, cursor, cursor_seq, addrs_slot,
+                reader,
+                decoder,
+                frame_tx,
+                closed,
+                bye,
+                taken_over,
+                alive,
+                cursor,
+                cursor_seq,
+                addrs_slot,
+                &mut control,
+                r_fps,
+                r_kbps,
+                r_dec,
+                r_shown,
+                hello_fps,
             );
         })?;
     }
@@ -670,7 +722,7 @@ pub fn connect(host: &Host, name: &str, hello: &ClientHello) -> Result<Session> 
                             // a frame boundary keeps the H.264 bitstream in
                             // order (packets alone can reorder the handoff).
                             alive.store(true, Ordering::Relaxed);
-                            if deliver_frame(&decoder, &data, &frame_tx)
+                            if deliver_frame(&decoder, &data, &frame_tx, &mut (0, 0))
                                 == Deliver::DecodeFail
                             {
                                 // References were lost (e.g. the transport
@@ -791,6 +843,10 @@ pub fn connect(host: &Host, name: &str, hello: &ClientHello) -> Result<Session> 
         cursor,
         cursor_seq,
         host_addrs,
+        host_fps,
+        host_kbps,
+        decoded,
+        shown,
         peer: host.address.clone(),
         port: host.port,
         peer_name: name.to_string(),
@@ -837,12 +893,28 @@ fn send_keyframe_request(writer: &tls_client::TlsWriter) {
     }
 }
 
+/// 自适应节流的底线：再慢也不再往下压。
+///
+/// 20 fps 是一块副屏还能用的下限——低于它，拖动窗口和看光标都已经不像
+/// "实时"了，用户宁可看到轻微的滞后也不想看幻灯片。
+const MIN_TUNE_FPS: u32 = 20;
+
+/// 告诉主机改帧率，码率原样递回主机自己报过的值（不猜）。
+fn send_tune(writer: &mut tls_client::TlsWriter, fps: u16, kbps: u32) {
+    if protocol::write_tune(writer, fps, kbps).is_ok() {
+        let _ = writer.flush();
+    }
+}
+
 /// Decodes one access unit and hands the frame to the GUI; returns false
 /// when the frame channel closed.
 /// Result of handing one encoded frame to the decoder.
 #[derive(PartialEq)]
 enum Deliver {
-    /// Decoded (or deliberately produced no output yet).
+    /// A picture came out and went to the GUI.
+    Frame,
+    /// Decoded, but nothing to show yet (a non-displayable unit, a parameter
+    /// set, the first frames of a stream).
     Ok,
     /// The decoder rejected the frame (references lost etc.) — the caller
     /// should ask the host for a keyframe.
@@ -855,12 +927,14 @@ fn deliver_frame(
     decoder: &Arc<std::sync::Mutex<VideoDecoder>>,
     data: &[u8],
     frame_tx: &Sender<crate::decode::VideoFrame>,
+    size: &mut (usize, usize),
 ) -> Deliver {
     let mut dec = decoder.lock().unwrap();
     match dec.decode(data) {
         Ok(Some(frame)) => {
+            *size = (frame.width, frame.height);
             if frame_tx.send(frame).is_ok() {
-                Deliver::Ok
+                Deliver::Frame
             } else {
                 Deliver::Closed
             }
@@ -873,6 +947,7 @@ fn deliver_frame(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn read_loop(
     mut reader: tls_client::TlsReader,
     decoder: Arc<std::sync::Mutex<VideoDecoder>>,
@@ -884,12 +959,80 @@ fn read_loop(
     cursor: Arc<Mutex<Option<crate::protocol::CursorUpdate>>>,
     cursor_seq: Arc<std::sync::atomic::AtomicU64>,
     host_addrs: Arc<Mutex<Option<(String, Vec<(u8, String)>)>>>,
+    control: &mut tls_client::TlsWriter,
+    host_fps: Arc<AtomicU32>,
+    host_kbps: Arc<AtomicU32>,
+    decoded: Arc<std::sync::atomic::AtomicU64>,
+    shown: Arc<std::sync::atomic::AtomicU64>,
+    hello_fps: u32,
 ) {
     let mut frames = 0u64;
     let mut bytes = 0u64;
-    let shown = (0usize, 0usize);
+    let mut last_size = (0usize, 0usize);
     let mut seen_kinds: Vec<u8> = Vec::new();
+    // 解码耗时 EWMA（毫秒）与自适应节流的账（v0.7.5）。
+    let mut decode_ms = 0.0f64;
+    let mut lowered_from = 0u32;
+    let mut last_tune: Option<Instant> = None;
+    let mut last_kf_request: Option<Instant> = None;
+    // 帧率上限：用户在 hello 里点名就用它，否则学主机自己报过的最高值。
+    let mut ceiling_fps = hello_fps;
+    let mut next_review = Instant::now() + Duration::from_secs(2);
+    // 上一轮统计的基准，用来算这一窗口里"解出来多少、上屏多少"。
+    let mut prev_decoded = 0u64;
+    let mut prev_shown = 0u64;
     loop {
+        // 每两秒看一次这条链路还跟不跟得上（v0.7.5）。
+        //
+        // 以前这里什么都不做：软件解 2560×1600 的 H.264 跟不上时，读线程
+        // 变慢，TCP 收到的字节堆在内核和发送缓冲里，画面一帧帧往后排——表现
+        // 不是"掉帧"，而是"鼠标动完半秒画面才动"。主机那侧其实早就支持
+        // `MSG_TUNE` 动态改帧率，只是这个客户端从来没发过。
+        if Instant::now() >= next_review {
+            next_review = Instant::now() + Duration::from_secs(2);
+            let fps = host_fps.load(Ordering::Relaxed);
+            let kbps = host_kbps.load(Ordering::Relaxed);
+            let dec = decoded.load(Ordering::Relaxed);
+            let shw = shown.load(Ordering::Relaxed);
+            let (d_dec, d_shw) = (dec - prev_decoded, shw - prev_shown);
+            prev_decoded = dec;
+            prev_shown = shw;
+            if fps > 0 && kbps > 0 && frames > 0 {
+                let interval = 1000.0 / fps as f64;
+                // 两条"跟不上"的证据：解码本身就吃掉将近一整帧的时间，或者
+                // 解出来的帧有一截根本没上屏（GUI 也在拖后腿）。两者都只会
+                // 让队列越积越长。
+                //
+                // 窗口最小化时 GUI 一帧都不画，那是"没人看"而不是"跟不上"：
+                // 这一窗口一帧都没上屏就只信解码耗时，免得缩到托盘里回来发现
+                // 帧率被压到 20。
+                let painted = d_shw > 0;
+                let behind =
+                    decode_ms > interval * 0.9 || (painted && d_dec > d_shw + 4);
+                let cooled = last_tune.is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
+                if behind && fps > MIN_TUNE_FPS && cooled {
+                    let want = (fps - 5).max(MIN_TUNE_FPS);
+                    if lowered_from == 0 {
+                        lowered_from = fps;
+                    }
+                    last_tune = Some(Instant::now());
+                    send_tune(control, want as u16, kbps);
+                    log::info!(
+                        "解码跟不上（{decode_ms:.1} ms/帧，主机 {fps} fps，本窗口掉 {} 帧），请主机降到 {want} fps",
+                        d_dec.saturating_sub(d_shw)
+                    );
+                } else if lowered_from > 0 && !behind && decode_ms < interval * 0.45 && fps < lowered_from && cooled {
+                    // 只把先前拿走的还回去，绝不越过用户/主机定下的帧率。
+                    let want = (fps + 5).min(lowered_from).min(ceiling_fps.max(fps));
+                    last_tune = Some(Instant::now());
+                    send_tune(control, want as u16, kbps);
+                    if want >= lowered_from {
+                        lowered_from = 0;
+                    }
+                    log::info!("解码已经跟得上（{decode_ms:.1} ms/帧），请主机回到 {want} fps");
+                }
+            }
+        }
         match protocol::read_message(&mut reader) {
             Ok(msg) => {
                 if !seen_kinds.contains(&msg.kind) {
@@ -903,10 +1046,36 @@ fn read_loop(
                     if msg.payload.len() > 8 {
                         let nal = &msg.payload[8..];
                         bytes += msg.payload.len() as u64;
-                        match deliver_frame(&decoder, nal, &frame_tx) {
+                        let t0 = Instant::now();
+                        let outcome = deliver_frame(&decoder, nal, &frame_tx, &mut last_size);
+                        let ms = t0.elapsed().as_secs_f64() * 1e3;
+                        decode_ms = if decode_ms == 0.0 { ms } else { decode_ms * 0.8 + ms * 0.2 };
+                        match outcome {
                             Deliver::Closed => break,
-                            Deliver::Ok => frames += 1,
-                            Deliver::DecodeFail => {}
+                            Deliver::Frame => {
+                                frames += 1;
+                                decoded.fetch_add(1, Ordering::Relaxed);
+                            }
+                            Deliver::Ok => {}
+                            // 解不动的帧不会自己好起来：主机的 GOP 是两秒，
+                            // 干等就是最长两秒的定格画面（v0.7.5）。
+                            Deliver::DecodeFail => {
+                                let due = last_kf_request
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(400));
+                                if due {
+                                    last_kf_request = Some(Instant::now());
+                                    send_keyframe_request(control);
+                                }
+                            }
+                        }
+                    }
+                }
+                MSG_RATE => {
+                    if let Some((fps, kbps)) = protocol::read_rate(&msg.payload) {
+                        host_fps.store(fps as u32, Ordering::Relaxed);
+                        host_kbps.store(kbps, Ordering::Relaxed);
+                        if hello_fps == 0 {
+                            ceiling_fps = ceiling_fps.max(fps as u32);
                         }
                     }
                 }
@@ -968,8 +1137,8 @@ fn read_loop(
                 log::info!(
                     "视频流结束：{why} — {e}（共收到 {frames} 帧 / {} KB，最后画面 {}x{}）",
                     bytes / 1024,
-                    shown.0,
-                    shown.1
+                    last_size.0,
+                    last_size.1
                 );
                 break;
             }

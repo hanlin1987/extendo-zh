@@ -870,8 +870,16 @@ fn attempt_connect(
             // 客户端画指针（~30ms）主要慢在主机采样节流 + 客户端重绘。
             // 代价：指针刷新率 = 视频帧率（30fps 档时指针也 30fps），
             // 但可以通过选 60fps 档缓解。
-            flags: FLAG_CURSOR_OVERLAY
-                | FLAG_UDP_INPUT
+            //
+            // v0.8.0：主机在指针移动时把采样间隔从 100ms 收到 8ms（见
+            // `POINTER_SLICE_MS`），"客户端画 = 慢"的前提已经变了；而且只有这条
+            // 通道能表达"指针在另一块屏的哪一边"。`SMON_CURSOR=channel` 切过去
+            // 做 A/B，默认保持不变，免得推翻上一轮刚验过的真实光标位图。
+            flags: if std::env::var("SMON_CURSOR").map(|v| v == "channel").unwrap_or(false) {
+                FLAG_CURSOR_CHANNEL
+            } else {
+                FLAG_CURSOR_OVERLAY
+            } | FLAG_UDP_INPUT
                 | if VIDEO_OVER_UDP { FLAG_UDP_VIDEO } else { 0 },
             // Explicit values beat the host defaults: a saved 120 fps or an
             // extreme bitrate can make the host's software encoder fail.
@@ -1071,7 +1079,12 @@ impl eframe::App for App {
             }
         }
 
-        if matches!(self.phase, Phase::Streaming { .. } | Phase::Connecting { .. }) {
+        if matches!(self.phase, Phase::Streaming { .. }) {
+            // 画面来了自己会立刻要求重绘（`poll_frames`），所以这里只留一条
+            // 慢心跳：转圈还在转的时候需要连续重绘，画面已经有了就不必每秒
+            // 白画 60 次（v0.7.6）。静止桌面靠主机 1 秒一次的心跳帧推动。
+            ctx.request_repaint_after(Duration::from_millis(if self.got_frame { 250 } else { 16 }));
+        } else if matches!(self.phase, Phase::Connecting { .. }) {
             ctx.request_repaint_after(Duration::from_millis(16));
         } else {
             ctx.request_repaint_after(Duration::from_millis(250));
@@ -1206,12 +1219,18 @@ impl App {
             newest = Some(frame);
         }
         if let Some(frame) = newest {
-            texture.set(
-                ColorImage::from_rgba_unmultiplied([frame.width, frame.height], &frame.rgba),
-                TextureOptions::LINEAR,
-            );
+            // 像素直接进纹理，中间不再拷一份 10 MB 的 RGBA 再去预乘
+            // （v0.7.5，见 `decode::VideoFrame`）。
+            texture.set(frame.into_color_image(), TextureOptions::LINEAR);
+            // 立刻重绘：`ui()` 末尾还有一条 16 ms 的定时重绘，帧刚好在定时
+            // 之前解出来时会白等一整个屏幕刷新周期（最长 16 ms，平均 8 ms）
+            // 才上屏。帧到了就画，延迟贴着解码（v0.7.6）。
+            ctx.request_repaint();
             // 第一帧到了：转圈可以收起来（v0.4.0）。
             self.got_frame = true;
+            // 上屏一帧。读线程拿它和"解出来多少帧"比较，差额就是这条链路
+            // 真正跟不上的证据（v0.7.5）。
+            session.shown.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         if session.closed.load(Ordering::Relaxed) {
             if session.host_bye.load(Ordering::Relaxed) {

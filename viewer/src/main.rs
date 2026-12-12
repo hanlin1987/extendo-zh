@@ -9,6 +9,7 @@ mod decode;
 mod gui;
 mod headless;
 mod hosts;
+mod hwdec;
 mod net;
 mod protocol;
 mod remote_input;
@@ -34,7 +35,30 @@ fn main() -> eframe::Result {
     }) {
         return headless::run(&arg);
     }
-    let options = eframe::NativeOptions {
+    // Test-only: GPU decode self-check. Encodes a synthetic picture with
+    // OpenH264, decodes it back through Media Foundation, times both and
+    // prints the colours it got. Needs no host and no network.
+    // `--hwdec-test=2560x1600` picks the size (default 1280x720).
+    if let Some(spec) = std::env::args().find_map(|a| {
+        a.strip_prefix("--hwdec-test")
+            .map(|rest| rest.trim_start_matches('=').to_string())
+    }) {
+        let (w, h) = spec
+            .split_once('x')
+            .and_then(|(w, h)| Some((w.parse().ok()?, h.parse().ok()?)))
+            .unwrap_or((1280u32, 720u32));
+        match hwdec::selftest(w as usize, h as usize, 24) {
+            Ok(summary) => {
+                println!("hwdec ok: {summary}");
+                std::process::exit(0);
+            }
+            Err(e) => {
+                println!("hwdec failed: {e:#}");
+                std::process::exit(1);
+            }
+        }
+    }
+    let mut options = eframe::NativeOptions {
         // 登录窗口 600x900 竖屏，可拉伸（与服务端一致）；拉伸时字体不变（egui 默认不随窗口缩放）。
         viewport: egui::ViewportBuilder::default()
             .with_title("Extendo 客户端")
@@ -42,6 +66,11 @@ fn main() -> eframe::Result {
             .with_min_inner_size([440.0, 560.0]),
         ..Default::default()
     };
+    // 关垂直同步（v0.7.6）：开着时每次上屏都要等最近的屏幕刷新点，最多白等
+    // 一整个刷新周期（60 Hz 是 16.7 ms），而这块延迟是纯加法、跟网络无关。
+    // 代价是画面可能在扫描中途换页（撕裂），远程桌面这种内容基本看不出来；
+    // 想看绝对干净的画面就设 `SMON_VSYNC=1` 换回同步刷新。
+    options.glow_options.vsync = vsync_enabled();
     eframe::run_native(
         "Extendo 客户端",
         options,
@@ -153,4 +182,30 @@ fn install_panic_hook() {
         let _ = log::logger().flush();
         previous(info);
     }));
+}
+
+/// 默认关垂直同步（延迟优先），`SMON_VSYNC=1` 恢复同步刷新。
+fn vsync_enabled() -> bool {
+    matches!(
+        std::env::var("SMON_VSYNC").as_deref(),
+        Ok("1") | Ok("on") | Ok("true") | Ok("yes")
+    )
+}
+
+/// Lifts the calling thread one notch above normal, so a busy machine (a game,
+/// a compile, a browser with 200 tabs) cannot make the decode thread miss its
+/// slot. Not `HIGH`: this only wins against background work, it never competes
+/// with whatever the user is actually looking at.
+pub(crate) fn raise_thread_priority(what: &str) {
+    #[cfg(windows)]
+    unsafe {
+        use windows::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        if SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL).is_err() {
+            log::debug!("SetThreadPriority({what}) failed");
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = what;
 }
