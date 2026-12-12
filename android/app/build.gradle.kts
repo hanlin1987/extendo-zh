@@ -12,8 +12,11 @@ android {
         applicationId = "io.github.hafijbge.extendo"
         minSdk = 24
         targetSdk = 35
-        versionCode = (System.getenv("SMON_VERSION_CODE") ?: "2").toInt()
-        versionName = System.getenv("SMON_VERSION_NAME") ?: "0.2.0"
+        // CI injects both from the tag; the fallbacks keep a plain local
+        // `gradle assembleRelease` on the current release instead of a
+        // versionCode that would be rejected as a downgrade (v0.8.0).
+        versionCode = (System.getenv("SMON_VERSION_CODE") ?: "800").toInt()
+        versionName = System.getenv("SMON_VERSION_NAME") ?: "0.8.0"
     }
 
     signingConfigs {
