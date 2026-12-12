@@ -700,6 +700,7 @@ private fun SettingsScreen(settings: AppSettings, onBack: () -> Unit) {
     var clipboard by remember { mutableStateOf(settings.clipboardSync) }
     var stats by remember { mutableStateOf(settings.showStats) }
     var reconnect by remember { mutableStateOf(settings.autoReconnect) }
+    var localPointer by remember { mutableStateOf(settings.localPointer) }
 
     val scroll = TopAppBarDefaults.pinnedScrollBehavior()
     Scaffold(
@@ -793,7 +794,7 @@ private fun SettingsScreen(settings: AppSettings, onBack: () -> Unit) {
                     Text(
                         when (inputMode) {
                             InputMode.SCROLL ->
-                                "单指滑动翻页（内容跟手，松手带惯性）· 轻点点击 · 双击放大 · 长按菜单。触摸时箭头隐藏，电脑上的鼠标一动箭头自动出现；要主动移动指针请用「鼠标」模式。"
+                                "单指滑动翻页（内容跟手，松手带惯性）· 轻点点击 · 双击放大 · 长按菜单。触摸时箭头仍会显示在手指落点，电脑上的鼠标也能照常用；要主动移动指针请用「鼠标」模式。"
                             InputMode.TOUCH ->
                                 "直接触摸电脑屏幕：点在哪就点在哪。在 GNOME 上支持捏合和滑动手势。"
                             InputMode.TRACKPAD ->
@@ -808,6 +809,14 @@ private fun SettingsScreen(settings: AppSettings, onBack: () -> Unit) {
                     SwitchRow("同步剪贴板", "在一台设备上复制，在另一台上粘贴", clipboard) { clipboard = it; settings.clipboardSync = it }
                     SwitchRow("性能悬浮窗", "显示帧率和带宽", stats) { stats = it; settings.showStats = it }
                     SwitchRow("自动重连", "连接中断时自动重试", reconnect) { reconnect = it; settings.autoReconnect = it }
+                    // 指针在哪一层画（v0.7.4）：关着是电脑把箭头画进画面（默认，
+                    // 延迟最低）；开着改成设备自己画，只动鼠标时电脑一个视频字节
+                    // 都不用编，指针刷新也比画面快。
+                    SwitchRow(
+                        "指针由本机绘制",
+                        "省带宽、指针更跟手；外观是本机按电脑传来的真实光标位图绘制",
+                        localPointer,
+                    ) { localPointer = it; settings.localPointer = it }
                     // 看哪块屏（v0.6.0）：两个人各看一块屏时，一个选主屏、一个选副屏。
                     var screenChoice by remember { mutableIntStateOf(settings.screen) }
                     Spacer(Modifier.height(8.dp))

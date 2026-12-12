@@ -49,8 +49,8 @@ class VideoDecoder(
     surface: Surface,
     width: Int,
     height: Int,
-    sps: ByteArray,
-    pps: ByteArray,
+    sps: ByteArray?,
+    pps: ByteArray?,
     variant: Int = VARIANT_LOW_LATENCY,
     /**
      * MediaFormat MIME of the stream: AVC, HEVC or AV1. The host picks the
@@ -106,8 +106,35 @@ class VideoDecoder(
 
     init {
         val format = MediaFormat.createVideoFormat(mimeType, width, height).apply {
-            setByteBuffer("csd-0", ByteBuffer.wrap(sps))
-            setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+            // Codec-specific data is codec-specific:
+            //  * H.264: csd-0 = SPS, csd-1 = PPS (both with start codes).
+            //  * HEVC:  csd-0 = VPS+SPS+PPS concatenated (start codes).
+            //  * AV1:   no separate parameter sets - the sequence header travels
+            //           in-band in every key frame (NVENC repeatSeqHdr=1), and
+            //           the decoder reads it from the bitstream. Passing an
+            //           H.264 SPS/PPS here (or none under the wrong key) makes
+            //           configure() succeed but every frame fail to decode.
+            when {
+                mimeType == MediaFormat.MIMETYPE_VIDEO_AV1 && sps != null -> {
+                    // AV1 csd-0 is the Sequence Header OBU (not SPS/PPS). We
+                    // extracted it from a key frame and pass it verbatim, with
+                    // its LEB128 size field, as a low-overhead OBU. The same
+                    // OBU also repeats in-band (NVENC repeatSeqHdr=1), so a
+                    // decoder that ignores csd still works.
+                    setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+                }
+                mimeType == MediaFormat.MIMETYPE_VIDEO_AV1 -> {
+                    // No sequence header captured yet: rely on in-band.
+                }
+                mimeType == MediaFormat.MIMETYPE_VIDEO_HEVC && sps != null -> {
+                    // For HEVC the caller packs VPS+SPS+PPS into `sps`.
+                    setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+                }
+                sps != null && pps != null -> {
+                    setByteBuffer("csd-0", ByteBuffer.wrap(sps))
+                    setByteBuffer("csd-1", ByteBuffer.wrap(pps))
+                }
+            }
             setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, width * height)
             // Rung 2 = both keys (lowest latency), rung 1 = low-latency
             // output only. Some MediaTek decoders wedge permanently when the
@@ -128,8 +155,23 @@ class VideoDecoder(
             codec.configure(format, surface, null, 0)
             codec.start()
         } catch (e: Exception) {
-            codec.release()
-            throw IllegalStateException("video decoder rejected ${width}x$height: ${e.message}", e)
+            // Some AV1 decoders reject a raw Sequence Header OBU in csd-0 and
+            // only accept the in-band one. Retry once without any csd before
+            // giving up - the bitstream carries the sequence header anyway.
+            if (mimeType == MediaFormat.MIMETYPE_VIDEO_AV1 && sps != null) {
+                try {
+                    format.removeKey("csd-0")
+                    codec.configure(format, surface, null, 0)
+                    codec.start()
+                    DiagLog.i(TAG, "AV1 decoder needed no csd; retried in-band")
+                } catch (e2: Exception) {
+                    codec.release()
+                    throw IllegalStateException("AV1 decoder rejected ${width}x$height (with and without csd): ${e2.message}", e2)
+                }
+            } else {
+                codec.release()
+                throw IllegalStateException("video decoder rejected ${width}x$height: ${e.message}", e)
+            }
         }
         DiagLog.i(
             TAG,
@@ -192,11 +234,31 @@ class VideoDecoder(
         return DecodeResult.DROPPED
     }
 
-    /** True when this access unit carries an IDR slice (NAL type 5). */
+    /**
+     * True when this access unit is a random-access point the decoder can
+     * start from after a flush. Codec-specific:
+     *  * H.264: an IDR slice is NAL type 5.
+     *  * HEVC:  IDR_W_RADL (19) / IDR_N_LP (20) / CRA (21), from the 2-byte
+     *           NAL header ((byte0 >> 1) & 0x3f).
+     *  * AV1:   a key frame. We detect either a Sequence Header OBU (type 1,
+     *           emitted on every key frame with repeatSeqHdr) or a frame OBU
+     *           (type 6 / type 3) whose frame_type bit says KEY (0).
+     */
     private fun isIdr(data: ByteArray): Boolean {
-        // Parameter sets and the slice header sit at the head of the unit.
         val head = if (data.size > 4096) data.copyOfRange(0, 4096) else data
-        return nalUnits(head).any { it.isNotEmpty() && (it[0].toInt() and 0x1f) == 5 }
+        return when (mimeType) {
+            MediaFormat.MIMETYPE_VIDEO_HEVC -> {
+                nalUnits(head).any { nal ->
+                    if (nal.isEmpty()) false
+                    else {
+                        val t = (nal[0].toInt() and 0x7f) shr 1
+                        t == 19 || t == 20 || t == 21
+                    }
+                }
+            }
+            MediaFormat.MIMETYPE_VIDEO_AV1 -> isAv1KeyFrame(head)
+            else -> nalUnits(head).any { it.isNotEmpty() && (it[0].toInt() and 0x1f) == 5 }
+        }
     }
 
     /** When the decoder last rendered to the surface (elapsedRealtime). */
@@ -350,5 +412,109 @@ class VideoDecoder(
         }
 
         fun withStartCode(nal: ByteArray): ByteArray = byteArrayOf(0, 0, 0, 1) + nal
+
+        /**
+         * Extracts the first Sequence Header OBU (type 1) from an AV1
+         * low-overhead / length-prefixed OBU stream, returned verbatim with its
+         * header and LEB128 size field — the form MediaCodec expects in csd-0.
+         * Returns null when no sequence header is present (a non-key frame).
+         */
+        fun av1SequenceHeader(data: ByteArray): ByteArray? {
+            var i = 0
+            while (i < data.size) {
+                val obuStart = i
+                val h = data[i].toInt() and 0xff
+                i++
+                val type = (h shr 3) and 0x0f
+                val hasExt = (h and 0x04) != 0
+                val hasSize = (h and 0x02) != 0
+                if (hasExt) {
+                    if (i >= data.size) return null
+                    i++
+                }
+                var size = 0
+                if (hasSize) {
+                    var shift = 0
+                    while (i < data.size && shift < 28) {
+                        val b = data[i].toInt() and 0xff
+                        i++
+                        size = size or ((b and 0x7f) shl shift)
+                        if ((b and 0x80) == 0) break
+                        shift += 7
+                    }
+                } else {
+                    size = data.size - i
+                }
+                if (size <= 0 || i + size > data.size) return null
+                if (type == 1) return data.copyOfRange(obuStart, i + size)
+                i += size
+            }
+            return null
+        }
+
+        /**
+         * True when [data] (AV1 low-overhead / length-prefixed OBU stream)
+         * carries a key frame. NVENC is configured with outputAnnexBFormat=0,
+         * so OBUs are, per byte: header(1) [extension(1)] size(leb128) payload.
+         * OBU type is (header >> 3) & 0x0f. A key frame is signalled either by
+         * OBU_SEQUENCE_HEADER (type 1, emitted on every key frame with
+         * repeatSeqHdr) or by a frame OBU (FRAME=6 / FRAME_HEADER=3) whose
+         * first payload bit, frame_type, is 0 (KEY_FRAME).
+         */
+        fun isAv1KeyFrame(data: ByteArray): Boolean {
+            var i = 0
+            var seqHeader = false
+            while (i < data.size) {
+                val h = data[i].toInt() and 0xff
+                i++
+                val type = (h shr 3) and 0x0f
+                val hasExt = (h and 0x04) != 0
+                val hasSize = (h and 0x02) != 0
+                if (hasExt) {
+                    if (i >= data.size) break
+                    i++ // skip extension byte
+                }
+                if (hasSize) {
+                    // Skip the LEB128 size field.
+                    var shift = 0
+                    var size = 0
+                    while (i < data.size && shift < 28) {
+                        val b = data[i].toInt() and 0xff
+                        i++
+                        size = size or ((b and 0x7f) shl shift)
+                        if ((b and 0x80) == 0) break
+                        shift += 7
+                    }
+                    if (size <= 0 || i >= data.size) continue
+                    when (type) {
+                        1 -> seqHeader = true // OBU_SEQUENCE_HEADER
+                        6, 3 -> {
+                            // payload[0]: frame_type is bit 7 (0 = key frame)
+                            val first = data[i].toInt() and 0xff
+                            if ((first and 0x80) == 0) return true
+                        }
+                    }
+                    i += size
+                } else {
+                    // OBU without size field: can't reliably walk further.
+                    break
+                }
+            }
+            return seqHeader
+        }
+
+        /**
+         * True when [data] carries an HEVC VPS/SPS/PPS set (types 32/33/34),
+         * read from the 2-byte NAL header: type = (byte0 >> 1) & 0x3f.
+         */
+        fun hasHevcParams(data: ByteArray): Boolean {
+            return nalUnits(data).any { nal ->
+                if (nal.isEmpty()) false
+                else {
+                    val t = (nal[0].toInt() and 0x7f) shr 1
+                    t == 32 || t == 33 || t == 34
+                }
+            }
+        }
     }
 }

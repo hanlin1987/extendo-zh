@@ -294,6 +294,20 @@ class AppSettings(context: Context) {
         get() = prefs.getBoolean("stats", false)
         set(v) = prefs.edit().putBoolean("stats", v).apply()
 
+    /**
+     * 指针由这台设备自己画（v0.7.4），默认关闭。
+     *
+     * 关闭时主机把箭头烘焙进视频帧：延迟最低（Sunshine 也是这么做的），代价是
+     * 指针刷新率等于视频帧率，而且鼠标一动主机就要重编一整幅画面。
+     *
+     * 打开后握手改走 FLAG_CURSOR_CHANNEL：主机不再烘焙，真实光标位图与位置
+     * 走 MSG_CURSOR 单独送来。桌面静止时一个视频字节都不用发，指针也能跑到
+     * 比视频更高的刷新率；代价是主机侧采样 + 本机重绘的两三帧延迟。
+     */
+    var localPointer: Boolean
+        get() = prefs.getBoolean("local_pointer", false)
+        set(v) = prefs.edit().putBoolean("local_pointer", v).apply()
+
     var autoReconnect: Boolean
         get() = prefs.getBoolean("auto_reconnect", true)
         set(v) = prefs.edit().putBoolean("auto_reconnect", v).apply()

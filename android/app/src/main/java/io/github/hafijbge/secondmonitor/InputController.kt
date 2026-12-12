@@ -104,7 +104,7 @@ class InputController(private val view: View, private val client: () -> StreamCl
         when (mode) {
             // v0.6.9：「触控」回到滚轮模拟——原生触摸在部分 Windows 会话里会被
             // 拒绝并降级成左键拖拽（指针跟手、滚不动网页）。滚轮在所有环境都能用。
-            // 指针虽落到触点，但画面上把这个箭头藏起来，看着就像没动。
+            // 指针落到触点，画面上照常画出箭头（v0.7.4 起触控模式也显示指针）。
             InputMode.SCROLL -> scrollTouch(e, c)
             InputMode.TOUCH -> touchscreen(e, c)
             InputMode.TRACKPAD -> trackpad(e, c)
@@ -146,8 +146,8 @@ class InputController(private val view: View, private val client: () -> StreamCl
     /**
      * 「触控」模式：像在客户端上用，单指滑动翻页。
      *
-     * 手指落下先把指针移到触点，滚轮就滚在手指这一块（"点哪滑哪"）；但画面上
-     * 这个箭头在触控模式下是隐藏的（StreamActivity.onCursor），所以看着并不跳。
+     * 手指落下先把指针移到触点，滚轮就滚在手指这一块（"点哪滑哪"）；画面上
+     * 这个箭头照常显示（v0.7.4 起），用户能看到指针停在手指落点。
      * 单指滑动 = 滚动页面（内容跟手，松手带惯性）· 轻点 = 点击 · 双击 = 放大
      * （Ctrl+滚轮）· 长按 = 右键菜单。
      *

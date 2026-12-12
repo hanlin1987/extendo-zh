@@ -41,6 +41,8 @@ data class StreamRequest(
     val decoderVariant: Int = VideoDecoder.VARIANT_LOW_LATENCY,
     /** Which monitor to show: SCREEN_PRIMARY / SECONDARY / AUTO (v0.6.0). */
     val screen: Int = Protocol.SCREEN_AUTO,
+    /** 指针由本机绘制（v0.7.4）：主机不再烘焙，走 MSG_CURSOR 通道。 */
+    val localPointer: Boolean = false,
 )
 
 /** Pointer image with its hotspot, in host pixels. */
@@ -87,11 +89,14 @@ class StreamClient(
         fun onVideoSize(width: Int, height: Int)
         fun onFirstFrame()
         /**
-         * Pointer drawn by the app. [x]/[y] are 0..1 of the video; [image] only when it changed.
-         * [dragging] means a window drag is running on the host, so the frame
-         * already contains a cursor (v0.3.32). [shape] is a standard Windows
-         * cursor id to draw as vectors, 0 when the host sent pixels instead
-         * (v0.3.34).
+         * Pointer drawn by the app. [x]/[y] are fractions of the video, and
+         * they run past 0..1 while the pointer is on a neighbouring screen.
+         * [image] only when it changed. [dragging] means a window drag is
+         * running on the host, so the frame already contains a cursor
+         * (v0.3.32). [shape] is a standard Windows cursor id to draw as
+         * vectors, 0 when the host sent pixels instead (v0.3.34). [away] is 0
+         * while the pointer is on this screen, else the side it left through
+         * (1 left, 2 right, 3 up, 4 down) - v0.8.0.
          */
         fun onCursor(
             visible: Boolean,
@@ -101,6 +106,7 @@ class StreamClient(
             sourceWidth: Int,
             shape: Int,
             image: CursorImage?,
+            away: Int = 0,
         )
         fun onClipboard(text: String)
         fun onTransfer(transfer: Transfer)
@@ -936,11 +942,17 @@ class StreamClient(
             .replaceFirstChar { it.uppercase() }
             .toByteArray(Charsets.UTF_8).take(60).toByteArray()
         val viaUsb = host == "127.0.0.1" || host == "::1" || host == "localhost"
-        // 方向 A（v0.7.3）：改回主机画指针（烤进视频帧），不再走独立通道。
-        // 原因：Moonlight 验证过，主机本地画指针延迟更低（~5ms），
-        // 客户端画指针（~30ms）主要慢在主机采样节流 + 客户端重绘。
-        // 代价：指针刷新率 = 视频帧率（30fps 档时指针也 30fps）。
-        var flags = Protocol.FLAG_CURSOR_OVERLAY
+        // 指针由谁画（v0.7.4 起可选）：
+        //   * 默认——FLAG_CURSOR_OVERLAY：主机把箭头烘焙进帧里。延迟最低，
+        //     代价是指针刷新率 = 视频帧率，鼠标每动一下都要重编一整幅画面。
+        //   * 本机绘制——FLAG_CURSOR_CHANNEL：主机不烘焙，位置与真实光标位图
+        //     走 MSG_CURSOR。桌面静止时没有任何视频要编。
+        // 两个标志互斥：同时发会让主机按烘焙处理，而本机又画一遍 = 双箭头。
+        var flags = if (request.localPointer) {
+            Protocol.FLAG_CURSOR_CHANNEL
+        } else {
+            Protocol.FLAG_CURSOR_OVERLAY
+        }
         if (!viaUsb) flags = flags or Protocol.FLAG_UDP_INPUT
         if (request.clipboard) flags = flags or Protocol.FLAG_CLIPBOARD
         // v0.5.7: ask the PC for its address table. IPv4 and IPv6 cannot be
@@ -1988,6 +2000,13 @@ class StreamClient(
             shape = input.readUnsignedByte()
             consumed += 1
         }
+        // 指针在隔壁屏时主机再跟一个方向字节（v0.8.0）。不认这一位的旧版本
+        // 读到这里就 skipFully 剩余长度，行为与之前一致。
+        var away = 0
+        if (flags and Protocol.CURSOR_FLAG_AWAY != 0 && consumed < length) {
+            away = input.readUnsignedByte()
+            consumed += 1
+        }
         input.skipFully(length - consumed)
         listener.onCursor(
             flags and Protocol.CURSOR_FLAG_VISIBLE != 0,
@@ -1997,6 +2016,7 @@ class StreamClient(
             sourceWidth,
             shape,
             image,
+            away,
         )
     }
 
@@ -2035,7 +2055,7 @@ class StreamClient(
      * the current one) when no alternative exists.
      */
     private fun switchCodec(): Boolean {
-        val names = DecoderLimits.candidates()
+        val names = DecoderLimits.candidatesFor(streamMime)
         val current = decoderName
         val idx = names.indexOf(current)
         val next = if (idx >= 0) names.getOrNull(idx + 1) else null
@@ -2051,13 +2071,27 @@ class StreamClient(
     }
 
     /**
-     * 这一帧里有没有 IDR 切片（NAL type 5）。
+     * 这一帧是不是解码器可以从头开始的关键帧。按当前码流格式区分：
+     *  * H.264: IDR 切片 = NAL type 5。
+     *  * HEVC:  IDR_W_RADL(19)/IDR_N_LP(20)/CRA(21)，2 字节 NAL 头。
+     *  * AV1:   关键帧（sequence header OBU 或 frame_type=KEY 的 frame OBU）。
      *
-     * 只扫包头 4 KiB：SPS/PPS/切片头一定在最前面，没必要遍历一整帧。
+     * 只扫包头 4 KiB：参数集 / 帧头都在最前面。
      */
     private fun isKeyframe(data: ByteArray): Boolean {
         val head = if (data.size > 4096) data.copyOfRange(0, 4096) else data
-        return VideoDecoder.nalUnits(head).any { it.isNotEmpty() && (it[0].toInt() and 0x1f) == 5 }
+        return when (streamMime) {
+            MediaFormat.MIMETYPE_VIDEO_HEVC -> VideoDecoder.hasHevcParams(head) ||
+                VideoDecoder.nalUnits(head).any { nal ->
+                    if (nal.isEmpty()) false
+                    else {
+                        val t = (nal[0].toInt() and 0x7f) shr 1
+                        t == 19 || t == 20 || t == 21
+                    }
+                }
+            MediaFormat.MIMETYPE_VIDEO_AV1 -> VideoDecoder.isAv1KeyFrame(head)
+            else -> VideoDecoder.nalUnits(head).any { it.isNotEmpty() && (it[0].toInt() and 0x1f) == 5 }
+        }
     }
 
     private fun onVideo(data: ByteArray, ptsUs: Long) {
@@ -2094,15 +2128,37 @@ class StreamClient(
             }
         }
         arrivedFrames++
-        // Parameter sets ride on keyframes. Keep the latest ones around: some
-        // GPU encoders emit them only once at startup, so a decoder rebuild
-        // must never depend on seeing them in-band again. Only the head of an
-        // access unit is scanned (SPS/PPS always precede the slice data).
+        // Parameter sets ride on keyframes. H.264 needs SPS/PPS (NAL 7/8) as
+        // csd; HEVC needs VPS/SPS/PPS (NAL 32/33/34). AV1 has NO separate
+        // parameter sets - its sequence header is an in-band OBU present in
+        // every key frame (NVENC repeatSeqHdr=1) - so none of this applies and
+        // the decoder must be created without csd. Only the head of an access
+        // unit is scanned (parameter sets always precede the slice data).
+        val isAv1 = streamMime == MediaFormat.MIMETYPE_VIDEO_AV1
+        val isHevc = streamMime == MediaFormat.MIMETYPE_VIDEO_HEVC
         val head = if (data.size > 4096) data.copyOfRange(0, 4096) else data
         val nals = VideoDecoder.nalUnits(head)
-        val frameSps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1f) == 7 }
-        val framePps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1f) == 8 }
-        if (frameSps != null && framePps != null) {
+        val frameSps: ByteArray?
+        val framePps: ByteArray?
+        if (isHevc) {
+            val real = { b: Byte -> (b.toInt() and 0x7f) shr 1 }
+            val vps = nals.firstOrNull { it.isNotEmpty() && real(it[0]) == 32 }
+            val sps = nals.firstOrNull { it.isNotEmpty() && real(it[0]) == 33 }
+            val pps = nals.firstOrNull { it.isNotEmpty() && real(it[0]) == 34 }
+            // Pack VPS+SPS+PPS into one csd-0 buffer (each with a start code).
+            frameSps = if (vps != null && sps != null && pps != null) {
+                VideoDecoder.withStartCode(vps) + VideoDecoder.withStartCode(sps) + VideoDecoder.withStartCode(pps)
+            } else null
+            framePps = null
+        } else if (!isAv1) {
+            frameSps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1f) == 7 }
+            framePps = nals.firstOrNull { it.isNotEmpty() && (it[0].toInt() and 0x1f) == 8 }
+        } else {
+            // AV1: no SPS/PPS; use the Sequence Header OBU as csd-0 when present.
+            frameSps = VideoDecoder.av1SequenceHeader(data)
+            framePps = null
+        }
+        if (frameSps != null && (isAv1 || isHevc || framePps != null)) {
             cachedSps = frameSps
             cachedPps = framePps
         }
@@ -2119,7 +2175,11 @@ class StreamClient(
             if (d == null) {
                 val sps = frameSps ?: cachedSps
                 val pps = framePps ?: cachedPps
-                if (sps == null || pps == null) {
+                // H.264 must have SPS+PPS before configure(); HEVC must have
+                // VPS+SPS+PPS. AV1 needs neither (in-band sequence header), so
+                // build the decoder immediately with null parameter sets.
+                val paramsReady = isAv1 || (sps != null && (isHevc || pps != null))
+                if (!paramsReady) {
                     needKeyframe = true
                 } else {
                     // Software decoders are never configured for low latency:
@@ -2139,15 +2199,24 @@ class StreamClient(
                             VideoDecoder.VARIANT_LOW_LATENCY_ONLY
                         else -> decoderVariant
                     }
+                    // HEVC params are already start-code-prefixed when packed
+                    // above; H.264 needs the prefix added; AV1 sequence header
+                    // OBU is passed verbatim (no start code).
+                    val csd0 = if (isAv1) sps
+                        else if (isHevc) sps
+                        else sps?.let { VideoDecoder.withStartCode(it) }
+                    val csd1 = if (isAv1 || isHevc) null
+                        else pps?.let { VideoDecoder.withStartCode(it) }
                     DiagLog.i(
                         TAG,
-                        "creating decoder ${videoWidth}x$videoHeight ($decoderName, params " +
-                            "${if (frameSps != null) "in-band" else "cached"}, variant $variant)",
+                        "creating decoder ${videoWidth}x$videoHeight ($decoderName, " +
+                            "mime $streamMime, params " +
+                            "${if (isAv1) "in-band" else if (frameSps != null) "in-band" else "cached"}, variant $variant)",
                     )
                     try {
                         d = VideoDecoder(
                             decoderName, surface, videoWidth, videoHeight,
-                            VideoDecoder.withStartCode(sps), VideoDecoder.withStartCode(pps),
+                            csd0, csd1,
                             variant, streamMime,
                         )
                         decoder = d

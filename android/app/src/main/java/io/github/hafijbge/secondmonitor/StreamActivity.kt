@@ -64,8 +64,6 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
     private val ui = Handler(Looper.getMainLooper())
 
     private var client: StreamClient? = null
-    /** 当前模式是否已让主机停画烘焙指针（方向 A 触控模式）。 */
-    private var cursorHiddenByMode = false
     // Keeps the tablet's WiFi out of power saving while the stream shows;
     // otherwise it dozes between packets and frames and touches arrive late.
     private var wifiLock: WifiManager.WifiLock? = null
@@ -181,9 +179,8 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
             state.modifiers.clear()
             state.modifiers.addAll(input.modifiers)
         }
-        // 会话起步就同步一次「触控 → 隐藏主机烘焙指针」的状态，避免从上次
-        // 的触控模式重连后，帧里先带一支箭头，等用户再切一次模式才消失。
-        cursorHiddenByMode = input.mode == InputMode.SCROLL
+        // 触控模式也保留主机烘焙的指针：手指落下时指针会落到触点，用户需要
+        // 看得见它停在哪里。不再向主机发 MSG_CURSOR_HIDDEN。
         state.inputMode.value = input.mode
         state.showStats.value = settings.showStats
         state.hostName.value = intent.getStringExtra(EXTRA_NAME) ?: host()
@@ -324,6 +321,8 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
             width = rw, height = rh, dpi = dpi,
             fps = settings.fps, bitrateKbps = settings.bitrateMbps * 1000,
             clipboard = settings.clipboardSync, decoderName = codecName,
+            // 指针由本机绘制（设置里可切）。关着就是主机烘焙进帧里。
+            localPointer = settings.localPointer,
             // Which monitor to show. Two devices can share one PC, one per
             // screen; the PC refuses a screen that already has a viewer.
             screen = settings.screen,
@@ -536,9 +535,6 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
         runOnUiThread {
             state.phase.value = Phase.STREAMING
             pushClipboard()
-            // 第一帧到手才真正把「触控 → 隐藏指针」状态推给主机：此前 client
-            // 还在握手，send 会丢；晚一帧补发只可能多看到半秒箭头，无害。
-            if (cursorHiddenByMode) client?.sendCursorHidden(true)
         }
     }
 
@@ -550,19 +546,24 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
         sourceWidth: Int,
         shape: Int,
         image: CursorImage?,
+        away: Int,
     ) {
-        // v0.7.3：方向 A——主机把指针直接烘焙进视频帧（握手不再请求
-        // FLAG_CURSOR_CHANNEL），本地这层箭头整段停用，否则会和帧里的
-        // 指针叠成双箭头。MSG_CURSOR 仍照常读取丢弃（读循环靠它对齐流），
-        // 这里直接收工。
-        cursorView.visibility = View.GONE
-        return
+        // 指针在哪一层画，由这次会话的握手标志决定（v0.7.4）：
+        //
+        //   * 烘焙模式（默认）——主机把箭头画进视频帧，这层必须整段停用，
+        //     否则会和帧里的指针叠成双箭头。MSG_CURSOR 仍照常读取丢弃，
+        //     读循环靠它对齐流。
+        //   * 本机模式——主机完全不烘焙，位置与真实光标位图都从这条通道来，
+        //     这里就得把它画出来，否则整场都没有指针。
+        if (!settings.localPointer) {
+            cursorView.visibility = View.GONE
+            return
+        }
+        onCursorLocal(visible, dragging, x, y, sourceWidth, shape, image, away)
     }
 
-    // 方向 A 之后这段本地绘制整体弃用，仅保留在此便于以后回退；
-    // 不再被调用（onCursor 上面直接收工）。
-    @Suppress("unused")
-    private fun onCursorUnused(
+    /** 本机绘制指针：烘焙模式的替代路径（设置「指针由本机绘制」）。 */
+    private fun onCursorLocal(
         visible: Boolean,
         dragging: Boolean,
         x: Float,
@@ -570,25 +571,17 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
         sourceWidth: Int,
         shape: Int,
         image: CursorImage?,
+        away: Int,
     ) {
         runOnUiThread {
             val sw = surfaceView.width
             val sh = surfaceView.height
-            // v0.6.10：「触控」模式按来源决定箭头显隐。触摸引起的指针更新（手指
-            // 按着，或刚把指针跟到触点）把箭头藏起来——指针仍在主机侧落到触点，
-            // 保证滚轮滚对手指那一块；窗口之外来的更新是电脑上的物理鼠标在动，
-            // 照常把箭头画出来。切到「触控板」「鼠标」模式则始终显示。
-            if (input.mode == InputMode.SCROLL && input.cursorHiddenByTouch()) {
-                cursorView.visibility = View.GONE
-                state.cursor.value = "触控（指针已隐藏）"
-                logCursor(false, dragging, x, y, sw, sh, 0, 0, 0, 0)
-                return@runOnUiThread
-            }
-            // A window drag makes the host's frame carry its own cursor, so
-            // ours would be the second arrow. Yielding to the frame is now the
-            // only behaviour: one pointer, at the cost of it advancing with
-            // the video instead of the mouse (v0.3.35, was a setting since
-            // v0.3.32).
+            // v0.6.10 的「触控模式下藏箭头」已经取消（v0.7.2 起触控模式也要
+            // 看得见指针），这里不再按输入模式分支。
+            //
+            // 拖窗口例外：那段时间是 Windows 自己把指针合成进桌面画面里的
+            // （v0.3.31 实测到过两个箭头），所以画面里已经有一个，本机这一层
+            // 必须让位。代价是拖动期间指针跟着画面走而不是跟着鼠标走。
             val yieldToFrame = dragging
             if (!visible || yieldToFrame || sw == 0 || sh == 0 || sourceWidth == 0) {
                 cursorView.visibility = View.GONE
@@ -680,8 +673,8 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
             // offset. Reported as "the pointer cannot be pulled all the way
             // down" (v0.3.37). Three ends now behave the same: the PC viewer
             // has always mapped the hot spot and nothing else.
-            val px = x * sw
-            val py = y * sh
+            val px = x.coerceIn(0f, 1f) * sw
+            val py = y.coerceIn(0f, 1f) * sh
             // Only reachable if the picture is narrower than the pointer
             // itself (a window shrunk to a sliver): nothing to align to, so
             // keep what little is on screen.
@@ -689,6 +682,11 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
             val ty = if (h > sh) 0f else py - hotY
             cursorView.translationX = tx
             cursorView.translationY = ty
+            // 指针在隔壁屏：主机把越界坐标照实发过来（x 可以是 1.3），压在边上
+            // 正好是 Windows 在屏幕最后一列只露出箭头尖的样子；再压暗一档，
+            // 说明"它没丢，在那边"——两路客户端各接一块屏时，这就是跨屏的全部
+            // 可见证据（v0.8.0）。
+            cursorView.alpha = if (away != 0) 0.55f else 1f
             cursorView.visibility = View.VISIBLE
             // 调试读数每秒更新十次就够了。以前每条 MSG_CURSOR 都改一次（实测
             // 每秒三四百条），Compose 因此一直在重组，白白和画面抢主线程
@@ -696,8 +694,15 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
             val nowMs = System.currentTimeMillis()
             if (nowMs - lastCursorStateAt >= 100) {
                 lastCursorStateAt = nowMs
+                val side = when (away) {
+                    1 -> " ←"
+                    2 -> " →"
+                    3 -> " ↑"
+                    4 -> " ↓"
+                    else -> ""
+                }
                 state.cursor.value = "有 ${"%.2f".format(x)},${"%.2f".format(y)}" +
-                    if (dragging) " 拖动" else ""
+                    side + if (dragging) " 拖动" else ""
             }
             logCursor(true, dragging, x, y, sw, sh, w, h, tx.toInt(), ty.toInt())
         }
@@ -919,17 +924,12 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback, StreamClient
             settings.inputMode = input.mode
             state.inputMode.value = input.mode
             state.message.value = input.mode.label + "模式"
-            // 方向 A：指针烤进视频帧。切进「触控」让主机停画指针（手指滚动
-            // 时不再有 Windows 箭头追手）；切回其它模式让主机继续画。本地这
-            // 层 cursorView 早已停用，但 GONE 一下能顺手清掉任何残留位图。
-            val hidden = input.mode == InputMode.SCROLL
-            if (hidden != cursorHiddenByMode) {
-                cursorHiddenByMode = hidden
-                client?.sendCursorHidden(hidden)
-            }
-            if (hidden) {
-                cursorView.visibility = View.GONE
-                state.cursor.value = "触控（指针已隐藏）"
+            // 方向 A：指针烤进视频帧。三种模式都让主机照常画指针——触控模式
+            // 下手指落下时箭头会落到触点，用户要能看见它。本地 cursorView 已
+            // 停用，GONE 一下顺手清掉任何残留位图。
+            cursorView.visibility = View.GONE
+            if (input.mode == InputMode.SCROLL) {
+                state.cursor.value = "触控（指针可见）"
             }
         }
 

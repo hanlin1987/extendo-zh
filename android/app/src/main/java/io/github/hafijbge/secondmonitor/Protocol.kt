@@ -59,6 +59,13 @@ object Protocol {
      * the pointer sharp at any size; older viewers skip the extra byte.
      */
     const val CURSOR_FLAG_SHAPE = 8
+    /**
+     * The pointer is on a neighbouring screen, so one byte follows saying which
+     * side (v0.8.0). One pointer for the whole desktop and one screen per
+     * stream: without this the arrow of the screen it left simply vanished, and
+     * "it went next door" looked exactly like "there is no pointer".
+     */
+    const val CURSOR_FLAG_AWAY = 16
 
     /** Standard Windows cursor shapes, the host's table in the same order. */
     const val SHAPE_ARROW = 1
