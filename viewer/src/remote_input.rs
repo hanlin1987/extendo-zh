@@ -253,6 +253,11 @@ fn key_action(
     if key == Key::Q && modifiers.ctrl && modifiers.alt && modifiers.shift {
         return None;
     }
+    // Alt+F4 同理：留给本地关观看端，不转给主机（钩子那边也放行它）。
+    // 以前连主机一起关，用户在客户端按 Alt+F4 反而退不出去（v0.8.2）。
+    if key == Key::F4 && modifiers.alt {
+        return None;
+    }
     let special = special_keysym(key);
     // 组合键用的键码：字母不带 Shift、数字用本身，和主机端 VK 表对得上。
     let command = command_keysym(key);
@@ -473,6 +478,16 @@ mod tests {
             Some(('c' as u32, false)),
             "松开 C 时不能因为 ctrl 已松开就吞掉 keyup"
         );
+        assert!(sent.is_empty());
+    }
+
+    /// Alt+F4 必须能关掉本地客户端，且不能顺手把主机程序也关掉。
+    #[test]
+    fn alt_f4_stays_local() {
+        let mut sent = HashSet::new();
+        let alt = egui::Modifiers { alt: true, ..Default::default() };
+        assert_eq!(key_action(Key::F4, true, alt, true, false, &mut sent), None);
+        assert_eq!(key_action(Key::F4, false, alt, true, false, &mut sent), None);
         assert!(sent.is_empty());
     }
 

@@ -2236,6 +2236,15 @@ impl App {
                     ));
                     self.cursor_renderer.draw(ctx, &painter, image_rect, &cursor);
                 }
+            } else if let Some(cursor) = session.cursor.lock().ok().and_then(|c| c.clone()) {
+                // 主机烤帧模式本来不画本机指针（会双箭头）。但指针跑到隔壁屏
+                // 后这块屏的帧里没有箭头，只剩"凭空消失"——补一个朝外的小三角
+                // 说明它去哪了，不画箭头本身（v0.8.2）。
+                let painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Foreground,
+                    egui::Id::new("extendo_cursor"),
+                ));
+                self.cursor_renderer.draw_away_hint(&painter, image_rect, &cursor);
             }
 
             if !got_frame {

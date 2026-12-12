@@ -123,6 +123,9 @@ mod imp {
         if active == ACTIVE.load(Ordering::Relaxed) {
             return;
         }
+        // 关掉期间 Win 的抬起事件是走 egui 而不是钩子的，状态会残留成"一直按着"，
+        // 下一次开启后所有键都被当成 Win 组合吞掉，连退出组合键都到不了窗口。
+        WIN_DOWN.store(false, Ordering::Relaxed);
         if active {
             match install() {
                 Ok(running) => {
@@ -214,7 +217,13 @@ mod imp {
 
         // 按着 Win 的键，以及偶尔漏掉状态的孤键，一起吞。
         let system = win_held || vk == 0x5b || vk == 0x5c;
-        let alt_menu = alt_down && matches!(vk, 0x09 | 0x1b | 0x73 | 0x20); // Tab Esc F4 Space
+        // Alt+F4 故意不吞：它是 Windows 的"关掉这个窗口"，用户按它就是想退出
+        // 观看端。吞掉转给主机会造成"本地关不掉、主机程序被关"的双重坑（v0.8.2）。
+        // Ctrl+Alt+Shift+Q 也不吞，那是本地的断开快捷键。
+        let alt_menu = alt_down && matches!(vk, 0x09 | 0x1b | 0x20); // Tab Esc Space
+        if vk == 0x73 || (vk == 0x51 && alt_down) {
+            return CallNextHookEx(None, code, wparam, lparam);
+        }
         if !system && !alt_menu {
             return CallNextHookEx(None, code, wparam, lparam);
         }

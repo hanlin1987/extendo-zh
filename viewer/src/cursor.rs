@@ -171,6 +171,25 @@ impl CursorRenderer {
         self.draw_edge_marker(painter, rect, cursor, size);
     }
 
+    /// 主机烤帧模式下的跨屏提示（v0.8.2）。
+    ///
+    /// 默认模式里箭头是主机画进视频帧的，观看端不能再画一支，否则双箭头。
+    /// 但指针跑到隔壁屏之后，这块屏的帧里**根本没有箭头** —— 用户看到的是
+    /// "指针走到边上就消失了"。这时只补一个朝外的小三角，说清楚它去哪了；
+    /// 不画箭头，避免指针回来时和帧里的那支重叠。
+    pub fn draw_away_hint(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        cursor: &CursorUpdate,
+    ) {
+        if cursor.away == 0 || !cursor.visible || rect.width() < 4.0 {
+            return;
+        }
+        let size = (rect.height() / 34.0).clamp(16.0, 64.0);
+        self.draw_edge_marker(painter, rect, cursor, size);
+    }
+
     /// 指针在隔壁屏时，在它越过去的那条边内侧画一个小三角，朝外。
     ///
     /// 箭头本身已经贴着边了（`map_pointer` 把越界坐标压到 0..1，和 Windows

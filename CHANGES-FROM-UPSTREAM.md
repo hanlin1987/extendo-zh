@@ -3,7 +3,7 @@
 > **对比基线**：`Hafij-BGE/Second-monitor` 的 `main` 分支，提交 `484a82c`
 > （"Android FTP server: 8 KB command line limit, catch all errors per session"）。
 >
-> **当前版本**：PC 主机 `0.8.1` / 安卓 `0.8.1` / PC 观看端 `0.8.1`（三者同版本号）。
+> **当前版本**：PC 主机 `0.8.2` / 安卓 `0.8.2` / PC 观看端 `0.8.2`（三者同版本号）。
 >
 > 本文按**实际能力**整理，不按版本号叙事；「有代码」不等于「已启用」，
 > 判断依据是握手能力位与运行时开关（见第六节）。
@@ -14,7 +14,7 @@
 
 | | 上游基线 | 现在 |
 |---|---|---|
-| PC 主机版本 | 0.2.5 | 0.8.1 |
+| PC 主机版本 | 0.2.5 | 0.8.2 |
 | 协议版本 | v4 | **v7（最低兼容 v6）** |
 | 代码量 | 基线 | 已跟踪文件 **+8,441 / −745 行**；新增源码约 **1 万行** |
 
@@ -163,7 +163,7 @@
    `platforms;android-35` + `build-tools;35.0.0`。
 2. **版本号来源**：主机/观看端写在各自的 `Cargo.toml`；安卓版本由环境变量
    `SMON_VERSION_CODE` / `SMON_VERSION_NAME` 在编译时注入，CI 从 tag 取。
-   不注入时 `gradle assembleRelease` 的兜底值就是当前版本（0.8.1 / versionCode 801），
+   不注入时 `gradle assembleRelease` 的兜底值就是当前版本（0.8.2 / versionCode 802），
    本地直接构建不会再产出装不上去的旧 versionCode。
 3. **签名密钥**：本仓库不含任何签名私钥。自行编译的 APK 若想覆盖安装已有版本，
    需使用与原版本相同的 debug keystore；否则请先卸载旧版。
