@@ -18,8 +18,6 @@ struct SettingsStore {
     /// 视频帧，延迟最低；打开后客户端自己画，才能表达"指针在隔壁屏"。
     local_pointer: bool,
     auto_reconnect: bool,
-    /// 把 Alt+Tab / Win 这类系统组合键也发给主机（并由 `keyhook` 在本地吞掉）。
-    capture_system_keys: bool,
 }
 
 impl Default for SettingsStore {
@@ -35,9 +33,6 @@ impl Default for SettingsStore {
             show_stats: false,
             local_pointer: false,
             auto_reconnect: false,
-            // 默认开：关掉的话全新安装的用户连 Ctrl+C 都到不了主机
-            // （旧注释写的就是这个意思，但默认值一直是 false，v0.8.1 修正）。
-            capture_system_keys: true,
         }
     }
 }
@@ -520,7 +515,6 @@ pub struct App {
     /// 只有它为真时才在画面上画本机指针；主机烤进帧时再画就是双箭头。
     pointer_channel: bool,
     auto_reconnect: bool,
-    capture_system_keys: bool,
     /// 键鼠转发（v0.6.1）：指针位置、三个键、滚轮、键盘。
     ///
     /// 里面记着「上一次发到哪」「哪几个键在主机上按着」，所以换会话必须
@@ -577,7 +571,6 @@ impl App {
             local_pointer: saved.local_pointer,
             pointer_channel: false,
             auto_reconnect: saved.auto_reconnect,
-            capture_system_keys: saved.capture_system_keys,
             remote: crate::remote_input::RemoteInput::default(),
         }
     }
@@ -968,9 +961,6 @@ impl eframe::App for App {
         if !self.hidden {
             return;
         }
-        // 收进托盘时一定要放开键盘钩子：否则整个系统的 Alt+Tab / Win 都被
-        // 我们吞掉，而画面已经看不见了。
-        crate::keyhook::set_active(false);
         if let Phase::Streaming { session, .. } = &self.phase {
             while session.frames.try_recv().is_ok() {}
         }
@@ -996,13 +986,6 @@ impl eframe::App for App {
         }
         // 托盘线程靠这个 ctx 叫窗口回来（每帧一次，第一次之后就写不进去了）。
         crate::tray::attach(&ctx);
-        // 系统快捷键拦截只在「串流中 + 窗口有焦点 + 开关打开」时生效。
-        // 其它时候钩子直接放行，不接管本地键盘。
-        crate::keyhook::set_active(
-            matches!(self.phase, Phase::Streaming { .. })
-                && self.capture_system_keys
-                && ctx.input(|i| i.focused),
-        );
         // 「关闭」= 收进托盘（v0.4.7）。副屏是常驻的，点叉往往只是先收起来，
         // 不该顺手把串流也结束掉；想真退出走托盘图标的右键菜单。
         if ctx.input(|i| i.viewport().close_requested()) && !crate::tray::quitting() {
@@ -1206,7 +1189,6 @@ impl App {
                     show_stats: self.show_stats,
                     local_pointer: self.local_pointer,
                     auto_reconnect: self.auto_reconnect,
-                    capture_system_keys: self.capture_system_keys,
                 }.save();
                 self.phase = Phase::Home { hosts: Vec::new(), scanning: true };
                 self.start_scan();
@@ -1969,12 +1951,6 @@ impl App {
                                     &mut self.local_pointer,
                                 );
                                 toggle_row(ui, "自动重连", "连接中断时自动重试", &mut self.auto_reconnect);
-                                toggle_row(
-                                    ui,
-                                    "捕获系统键盘快捷键",
-                                    "Alt+Tab / Win 键只发给主机，本机不再响应；关闭时两边各响应一次",
-                                    &mut self.capture_system_keys,
-                                );
                                 ui.add_space(8.0);
                                 ui.label(egui::RichText::new("看哪块屏").strong().size(14.0));
                                 ui.add_space(4.0);
@@ -2185,7 +2161,7 @@ impl App {
             // —— 键鼠转发（v0.6.1）——
             // 位置按 image_rect 归一化，与主机的 `move_to` 一一对应；按键松开、
             // 失焦收手这些都在里面处理。
-            self.remote.pump(ctx, &video_resp, image_rect, &session, self.capture_system_keys);
+            self.remote.pump(ctx, &video_resp, image_rect, &session);
 
             // —— 性能悬浮窗（v0.8.0：开关以前只落盘，从来没有画过）——
             // 主机自己报的帧率/码率是唯一可信的"发出去了多少"；上屏帧数用

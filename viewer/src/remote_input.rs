@@ -17,9 +17,9 @@
 //! * 所有发出去的键都记在 `sent` 里，松开时按账本补 keyup。只靠事件自带的
 //!   修饰键状态是不够的：先松 Ctrl 再松 C，松开事件里 `ctrl` 已经是 false，
 //!   于是 C 永远留在按下状态（v0.8.0 的卡键 bug）。
-//! * 「捕获系统键盘快捷键」关掉时，Alt / Win 参与的组合整组放行给 Windows；
-//!   打开时由 `keyhook` 在系统层把它们吞下来再从这里补发，否则本地和主机
-//!   会各响应一次。
+//! * Alt / Win 参与的系统组合键（Alt+Tab、Win+R 等）一律放行给本机 Windows，
+//!   不转发主机。v0.8.1 曾加过「捕获系统键盘快捷键」开关和低级键盘钩子想做到
+//!   "只发给主机"，但它会吞掉本地退出键、偶尔还残留状态，v0.8.3 整个去掉。
 //!
 //! 只在窗口有焦点时发送。失焦、切换会话、断开时把所有按下的键（含键盘）
 //! 松开，免得主机那边卡住一个按住不放的左键或者 Alt。
@@ -81,19 +81,7 @@ impl RemoteInput {
     /// 把这一帧的输入交给主机。
     ///
     /// `resp` 是覆盖画面矩形的那块可交互区域，`rect` 是画面本身（不含黑边）。
-    pub fn pump(&mut self, ctx: &egui::Context, resp: &Response, rect: egui::Rect, session: &Session, capture_system_keys: bool) {
-        // 被键盘钩子吞掉的系统组合键（Alt+Tab、Win+…）走这条路进主机：
-        // egui 压根收不到它们，不从这里补就等于按了没反应。
-        for (keysym, pressed) in crate::keyhook::drain() {
-            if pressed {
-                if self.sent.insert(keysym) {
-                    session.send_key(keysym, true);
-                }
-            } else if self.sent.remove(&keysym) {
-                session.send_key(keysym, false);
-            }
-        }
-
+    pub fn pump(&mut self, ctx: &egui::Context, resp: &Response, rect: egui::Rect, session: &Session) {
         let focused = ctx.input(|i| i.focused);
         if !focused {
             // 失焦了就别再往里发，也别让主机以为键还按着。
@@ -116,8 +104,8 @@ impl RemoteInput {
             } else {
                 i.pointer.hover_pos()
             };
-            // Win 键不在 `Modifiers` 里（egui 只有 alt/ctrl/shift/cmd），要么从
-            // 键盘状态问，要么问钩子 —— 按着 Win 时的键必须当成系统组合处理。
+            // Win 键不在 `Modifiers` 里（egui 只有 alt/ctrl/shift/cmd），
+            // 单独从键盘状态问一次。
             let win = i.key_down(Key::SuperLeft) || i.key_down(Key::SuperRight);
             (
                 p,
@@ -127,7 +115,7 @@ impl RemoteInput {
                     i.pointer.button_down(PointerButton::Middle),
                 ],
                 i.events.clone(),
-                i.modifiers.ctrl || i.modifiers.alt || win || crate::keyhook::win_down(),
+                i.modifiers.ctrl || i.modifiers.alt || win,
             )
         });
 
@@ -167,8 +155,7 @@ impl RemoteInput {
         }
 
         // —— 滚轮与键盘 ——
-        let win_held = ctx.input(|i| i.key_down(Key::SuperLeft) || i.key_down(Key::SuperRight))
-            || crate::keyhook::win_down();
+        let win_held = ctx.input(|i| i.key_down(Key::SuperLeft) || i.key_down(Key::SuperRight));
         for ev in events {
             match ev {
                 egui::Event::MouseWheel { unit, delta, .. } => {
@@ -202,14 +189,9 @@ impl RemoteInput {
                 egui::Event::Key { key, pressed, modifiers, .. } => {
                     // 判定与记账都在 `key_action` 里，好让单测覆盖「先松 Ctrl
                     // 再松 C」这类顺序问题。
-                    if let Some((keysym, pressed)) = key_action(
-                        key,
-                        pressed,
-                        modifiers,
-                        capture_system_keys,
-                        win_held,
-                        &mut self.sent,
-                    ) {
+                    if let Some((keysym, pressed)) =
+                        key_action(key, pressed, modifiers, win_held, &mut self.sent)
+                    {
                         session.send_key(keysym, pressed);
                     }
                 }
@@ -245,7 +227,6 @@ fn key_action(
     key: Key,
     pressed: bool,
     modifiers: egui::Modifiers,
-    capture_system_keys: bool,
     win_held: bool,
     sent: &mut HashSet<u32>,
 ) -> Option<(u32, bool)> {
@@ -261,20 +242,20 @@ fn key_action(
     let special = special_keysym(key);
     // 组合键用的键码：字母不带 Shift、数字用本身，和主机端 VK 表对得上。
     let command = command_keysym(key);
-    // Alt / Win 参与的就是系统组合（Alt+Tab、Win+R），开关关掉时整组放行。
+    // Alt / Win 参与的就是系统组合（Alt+Tab、Win+R），整组留给本机 Windows。
     let system = modifiers.alt
         || win_held
         || matches!(key, Key::SuperLeft | Key::SuperRight);
 
     if pressed {
-        if !capture_system_keys && system {
+        if system {
             return None;
         }
         let keysym = match special {
             Some(k) => k,
             None => {
                 // 其余可打印键平时交给 `Event::Text`（否则一个字打两遍），
-                // 只有按住 Ctrl/Alt/Win 时才在这里发键码。
+                // 只有按住 Ctrl 时才在这里发键码（Alt/Win 已按系统组合放行）。
                 if !(modifiers.ctrl || modifiers.alt || win_held) {
                     return None;
                 }
@@ -460,21 +441,21 @@ mod tests {
     fn ctrl_combo_releases_in_either_order() {
         let mut sent = HashSet::new();
         // 顺序一：Ctrl↓ C↓ C↑ Ctrl↑
-        assert_eq!(key_action(Key::ControlLeft, true, ctrl(), true, false, &mut sent), Some((0xffe3, true)));
-        assert_eq!(key_action(Key::C, true, ctrl(), true, false, &mut sent), Some(('c' as u32, true)));
-        assert_eq!(key_action(Key::C, false, ctrl(), true, false, &mut sent), Some(('c' as u32, false)));
-        assert_eq!(key_action(Key::ControlLeft, false, ctrl(), true, false, &mut sent), Some((0xffe3, false)));
+        assert_eq!(key_action(Key::ControlLeft, true, ctrl(), false, &mut sent), Some((0xffe3, true)));
+        assert_eq!(key_action(Key::C, true, ctrl(), false, &mut sent), Some(('c' as u32, true)));
+        assert_eq!(key_action(Key::C, false, ctrl(), false, &mut sent), Some(('c' as u32, false)));
+        assert_eq!(key_action(Key::ControlLeft, false, ctrl(), false, &mut sent), Some((0xffe3, false)));
         assert!(sent.is_empty(), "账本必须清干净");
 
         // 顺序二：Ctrl↓ C↓ Ctrl↑ C↑（C 的松开事件里已经没有 ctrl）
-        assert!(key_action(Key::ControlLeft, true, ctrl(), true, false, &mut sent).is_some());
-        assert!(key_action(Key::C, true, ctrl(), true, false, &mut sent).is_some());
+        assert!(key_action(Key::ControlLeft, true, ctrl(), false, &mut sent).is_some());
+        assert!(key_action(Key::C, true, ctrl(), false, &mut sent).is_some());
         assert_eq!(
-            key_action(Key::ControlLeft, false, egui::Modifiers::NONE, true, false, &mut sent),
+            key_action(Key::ControlLeft, false, egui::Modifiers::NONE, false, &mut sent),
             Some((0xffe3, false))
         );
         assert_eq!(
-            key_action(Key::C, false, egui::Modifiers::NONE, true, false, &mut sent),
+            key_action(Key::C, false, egui::Modifiers::NONE, false, &mut sent),
             Some(('c' as u32, false)),
             "松开 C 时不能因为 ctrl 已松开就吞掉 keyup"
         );
@@ -486,30 +467,25 @@ mod tests {
     fn alt_f4_stays_local() {
         let mut sent = HashSet::new();
         let alt = egui::Modifiers { alt: true, ..Default::default() };
-        assert_eq!(key_action(Key::F4, true, alt, true, false, &mut sent), None);
-        assert_eq!(key_action(Key::F4, false, alt, true, false, &mut sent), None);
+        assert_eq!(key_action(Key::F4, true, alt, false, &mut sent), None);
+        assert_eq!(key_action(Key::F4, false, alt, false, &mut sent), None);
         assert!(sent.is_empty());
     }
 
-    /// 关掉「捕获系统快捷键」时 Alt/Win 组合整组放行，普通 Ctrl 组合照旧转发。
+    /// Alt / Win 组合整组留在本地，普通 Ctrl 组合照旧转发。
     #[test]
-    fn system_combos_pass_through_when_capture_is_off() {
+    fn system_combos_stay_local() {
         let mut sent = HashSet::new();
         let alt = egui::Modifiers { alt: true, ..Default::default() };
-        assert_eq!(key_action(Key::Tab, true, alt, false, false, &mut sent), None);
-        assert_eq!(key_action(Key::AltLeft, true, alt, false, false, &mut sent), None);
-        assert_eq!(key_action(Key::R, true, egui::Modifiers::NONE, false, true, &mut sent), None);
+        assert_eq!(key_action(Key::Tab, true, alt, false, &mut sent), None);
+        assert_eq!(key_action(Key::AltLeft, true, alt, false, &mut sent), None);
+        assert_eq!(key_action(Key::R, true, egui::Modifiers::NONE, true, &mut sent), None);
         assert!(sent.is_empty(), "放行的键不能留在账本里，否则会凭空发 keyup");
 
-        // Ctrl+C 只涉及 Ctrl，开关关着也要转发。
+        // Ctrl+C 只涉及 Ctrl，照旧转发。
         assert_eq!(
-            key_action(Key::C, true, ctrl(), false, false, &mut sent),
+            key_action(Key::C, true, ctrl(), false, &mut sent),
             Some(('c' as u32, true))
-        );
-        // 开关打开时 Alt+Tab 才走主机。
-        assert_eq!(
-            key_action(Key::Tab, true, alt, true, false, &mut sent),
-            Some((0xff09, true))
         );
     }
 
@@ -517,10 +493,10 @@ mod tests {
     #[test]
     fn repeated_press_is_sent_once() {
         let mut sent = HashSet::new();
-        assert!(key_action(Key::ArrowLeft, true, egui::Modifiers::NONE, true, false, &mut sent).is_some());
-        assert_eq!(key_action(Key::ArrowLeft, true, egui::Modifiers::NONE, true, false, &mut sent), None);
+        assert!(key_action(Key::ArrowLeft, true, egui::Modifiers::NONE, false, &mut sent).is_some());
+        assert_eq!(key_action(Key::ArrowLeft, true, egui::Modifiers::NONE, false, &mut sent), None);
         assert_eq!(
-            key_action(Key::ArrowLeft, false, egui::Modifiers::NONE, true, false, &mut sent),
+            key_action(Key::ArrowLeft, false, egui::Modifiers::NONE, false, &mut sent),
             Some((0xff51, false))
         );
     }
@@ -530,6 +506,6 @@ mod tests {
     fn local_quit_combo_is_never_forwarded() {
         let mut sent = HashSet::new();
         let all = egui::Modifiers { ctrl: true, alt: true, shift: true, ..Default::default() };
-        assert_eq!(key_action(Key::Q, true, all, true, false, &mut sent), None);
+        assert_eq!(key_action(Key::Q, true, all, false, &mut sent), None);
     }
 }

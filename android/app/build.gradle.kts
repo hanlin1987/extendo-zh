@@ -14,9 +14,9 @@ android {
         targetSdk = 35
         // CI injects both from the tag; the fallbacks keep a plain local
         // `gradle assembleRelease` on the current release instead of a
-        // versionCode that would be rejected as a downgrade (v0.8.0 -> 0.8.2).
-        versionCode = (System.getenv("SMON_VERSION_CODE") ?: "802").toInt()
-        versionName = System.getenv("SMON_VERSION_NAME") ?: "0.8.2"
+        // versionCode that would be rejected as a downgrade (v0.8.0 -> 0.8.3).
+        versionCode = (System.getenv("SMON_VERSION_CODE") ?: "803").toInt()
+        versionName = System.getenv("SMON_VERSION_NAME") ?: "0.8.3"
     }
 
     signingConfigs {
