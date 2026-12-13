@@ -698,7 +698,7 @@ dependencies = [
 
 [[package]]
 name = "extendo-viewer"
-version = "0.8.6"
+version = "0.8.9"
 dependencies = [
  "anyhow",
  "dirs",

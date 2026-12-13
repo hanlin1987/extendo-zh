@@ -973,6 +973,8 @@ fn read_loop(
     // 解码耗时 EWMA（毫秒）与自适应节流的账（v0.7.5）。
     let mut decode_ms = 0.0f64;
     let mut lowered_from = 0u32;
+    // 连着几个两秒窗口"跟不上"：一次抖动（垂直同步相位、窗口刚恢复）不降帧率。
+    let mut behind_windows = 0u32;
     let mut last_tune: Option<Instant> = None;
     let mut last_kf_request: Option<Instant> = None;
     // 帧率上限：用户在 hello 里点名就用它，否则学主机自己报过的最高值。
@@ -1006,22 +1008,37 @@ fn read_loop(
                 // 窗口最小化时 GUI 一帧都不画，那是"没人看"而不是"跟不上"：
                 // 这一窗口一帧都没上屏就只信解码耗时，免得缩到托盘里回来发现
                 // 帧率被压到 20。
+                //
+                // 上屏这一条要看得粗一些（v0.8.9）：60 fps 的流放在 60 Hz 屏上，
+                // 解码完成时刻和垂直同步的相位本来就对不齐，两秒里被合并掉三四帧
+                // 是常态。以前写的是"少 5 帧就降"，于是 60 → 55 → 50 一路滑到
+                // 20，而且恢复条件（解码耗时 < 半帧）对"硬解+回读"这条路太严，
+                // 掉下去基本回不来 —— 电脑端"越看越卡"就是这么来的。现在只有
+                // 丢掉两成以上（GUI 明显画不动）才算证据。
                 let painted = d_shw > 0;
-                let behind =
-                    decode_ms > interval * 0.9 || (painted && d_dec > d_shw + 4);
+                let lost = d_dec.saturating_sub(d_shw) as f64;
+                let gui_behind = painted && lost > d_dec as f64 * 0.2 + 4.0;
+                let behind = decode_ms > interval * 0.9 || gui_behind;
+                if behind {
+                    behind_windows += 1;
+                } else {
+                    behind_windows = 0;
+                }
                 let cooled = last_tune.is_none_or(|t| t.elapsed() >= Duration::from_secs(3));
-                if behind && fps > MIN_TUNE_FPS && cooled {
+                // 连着两个窗口都跟不上才动手，一次抖动不值得降帧率。
+                if behind_windows >= 2 && fps > MIN_TUNE_FPS && cooled {
                     let want = (fps - 5).max(MIN_TUNE_FPS);
                     if lowered_from == 0 {
                         lowered_from = fps;
                     }
+                    behind_windows = 0;
                     last_tune = Some(Instant::now());
                     send_tune(control, want as u16, kbps);
                     log::info!(
                         "解码跟不上（{decode_ms:.1} ms/帧，主机 {fps} fps，本窗口掉 {} 帧），请主机降到 {want} fps",
                         d_dec.saturating_sub(d_shw)
                     );
-                } else if lowered_from > 0 && !behind && decode_ms < interval * 0.45 && fps < lowered_from && cooled {
+                } else if lowered_from > 0 && !behind && decode_ms < interval * 0.6 && fps < lowered_from && cooled {
                     // 只把先前拿走的还回去，绝不越过用户/主机定下的帧率。
                     let want = (fps + 5).min(lowered_from).min(ceiling_fps.max(fps));
                     last_tune = Some(Instant::now());

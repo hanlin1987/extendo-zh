@@ -842,6 +842,23 @@ fn run_connect(
     let _ = tx.send(ConnectEvent::Failed(text));
 }
 
+/// 画质「自动」档的帧率与码率（v0.8.9）。
+///
+/// 按像素配码率，但**不再按像素砍帧率**：以前超过 220 万像素（也就是 2K
+/// 窗口，1920x1200 就够）就降到 30 fps —— 那条线本是给「主机只能软编」留的
+/// 保险，可它让同一块屏上平板跑 45~90 fps、电脑只有 30 fps，「没安卓流畅」
+/// 就是这么来的。主机是采集驱动的，它编不动自然会少发，不需要客户端先自断
+/// 一条腿。只有真到 4K 以上才回 30 fps：H.264 4K60 的码率解不动也占带宽。
+fn auto_quality(pixels: u32) -> (u8, u32) {
+    if pixels > 4_200_000 {
+        (30, 45_000)
+    } else if pixels > 2_200_000 {
+        (60, 30_000)
+    } else {
+        (60, 20_000)
+    }
+}
+
 fn attempt_connect(
     host: &Host,
     size: (u16, u16),
@@ -891,16 +908,13 @@ fn attempt_connect(
     let height = height.max(240) & !1;
     // 画质档位（与安卓端 Quality 枚举一致）：
     // 0=自动 1=流畅(60fps/12M) 2=低延迟(60fps/6M) 3=清晰(30fps/30M) 4=自定义。
-    // 自动时保留原逻辑：高分辨率降 30fps 避免软件编码卡死。
     let pixels = width as u32 * height as u32;
     let (fps, bitrate_kbps) = match quality {
         1 => (60, 12_000),
         2 => (60, 6_000),
         3 => (30, 30_000),
         4 => (custom_fps.min(120) as u8, custom_bitrate.clamp(2, 60) * 1_000),
-        _ => {
-            if pixels > 2_200_000 { (30, 25_000) } else { (60, 20_000) }
-        }
+        _ => auto_quality(pixels),
     };
     log::info!("请求画面 {width}x{height} @ {fps} fps, {bitrate_kbps} kbps (画质档 {quality})");
     // 第二次拨号从刚连上的那个地址起：probe 已经试过整张表，不必再来一遍。
@@ -2307,6 +2321,17 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 自动档在 2K 窗口上必须还是 60 fps（v0.8.9）：1920x1200 与 2560x1440
+    /// 都曾经被压到 30 fps，而安卓在同一块屏上跑 45~90 fps。
+    #[test]
+    fn the_automatic_quality_keeps_sixty_frames_on_a_2k_window() {
+        assert_eq!(auto_quality(1280 * 720), (60, 20_000));
+        assert_eq!(auto_quality(1920 * 1200), (60, 30_000));
+        assert_eq!(auto_quality(2560 * 1440), (60, 30_000));
+        // 4K 仍然是 30 fps：H.264 4K60 的码率和解码都不该由「自动」来背。
+        assert_eq!(auto_quality(3840 * 2160), (30, 45_000));
+    }
 
     #[test]
     fn split_address_forms() {

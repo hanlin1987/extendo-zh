@@ -245,10 +245,14 @@ impl VideoDecoder {
         if width == 0 || height == 0 {
             return Ok(None);
         }
-        let mut pixels = vec![egui::Color32::BLACK; width * height];
-        // Sound: the buffer is fully initialised (so no uninitialised byte can
-        // be read) and `u8` accepts every bit pattern. The decoder overwrites
-        // all four channels of every pixel anyway.
+        // 不先 memset 成黑色再整块覆盖（v0.8.9）：1920x1200 一帧要白写
+        // 9 MB，60 fps 就是 550 MB/s 的无效内存带宽，正好压在"每帧多少
+        // 毫秒"的预算里、也是抖动的一个来源。`write_rgba8` 会写满每一个
+        // 像素的四个通道，所以下面那次 `set_len` 之后不留任何未初始化字节。
+        let mut pixels: Vec<egui::Color32> = Vec::with_capacity(width * height);
+        // Sound: `Color32` 是四个 `u8`，任何位型都合法；容量已按同样的
+        // 像素数预留，长度补到容量之前不读任何字节。
+        unsafe { pixels.set_len(width * height) };
         let bytes = unsafe {
             std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), width * height * 4)
         };
