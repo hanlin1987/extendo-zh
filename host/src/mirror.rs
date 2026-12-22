@@ -1,7 +1,7 @@
 //! Extendo Mirror: shows and controls a phone on the PC using scrcpy, over a
 //! USB cable or WiFi (adb over TCP).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -333,7 +333,7 @@ pub fn enable_wifi(shared: Arc<Shared>, device: AdbDevice) {
         thread::sleep(Duration::from_secs(2));
         let address = format!("{ip}:{ADB_WIFI_PORT}");
         busy("正在通过 WiFi 连接…");
-        connect_blocking(&shared, &adb, &address);
+        connect_blocking(&shared, &adb, &address, None);
         busy("");
     });
 }
@@ -351,11 +351,25 @@ pub fn connect(shared: Arc<Shared>, address: String) {
     shared.update_status(|s| {
         s.connect_note = Some((true, format!("正在连接 {address}…")));
     });
-    thread::spawn(move || connect_blocking(&shared, &adb, &address));
+    thread::spawn(move || connect_blocking(&shared, &adb, &address, None));
 }
 
-fn connect_blocking(shared: &Shared, adb: &PathBuf, address: &str) {
-    let note = match adb::run(adb, &["connect", address]) {
+/// Connects to a phone discovered over mDNS. Android 11+ wireless debugging
+/// uses a TLS port; some adb builds only enable TLS when addressed by the
+/// mDNS service name rather than by `ip:port`, so try both.
+pub fn connect_mdns(shared: Arc<Shared>, svc: MdnsService) {
+    let Some(adb) = shared.status().adb_path.clone() else {
+        return;
+    };
+    let address = svc.address.clone();
+    shared.update_status(|s| {
+        s.connect_note = Some((true, format!("正在连接 {address}…")));
+    });
+    thread::spawn(move || connect_blocking(&shared, &adb, &address, Some(&svc)));
+}
+
+fn connect_blocking(shared: &Shared, adb: &PathBuf, address: &str, svc: Option<&MdnsService>) {
+    let note = match adb_connect(adb, svc, address) {
         // adb prints "failed to connect" with exit status 0 on older versions.
         Ok(out) if out.contains("connected to") => {
             log::info!("phone connected over WiFi at {address}");
@@ -368,6 +382,28 @@ fn connect_blocking(shared: &Shared, adb: &PathBuf, address: &str) {
         }
     };
     shared.update_status(|s| s.connect_note = Some(note));
+}
+
+/// `adb connect` to a wireless-debugging TLS port sometimes works only via the
+/// mDNS service name (`adb-SERIAL-xxxx`), not via raw `ip:port`.
+fn adb_connect(adb: &PathBuf, svc: Option<&MdnsService>, address: &str) -> Result<String, String> {
+    let first = adb::run(adb, &["connect", address]);
+    if matches!(&first, Ok(out) if out.contains("connected to")) {
+        return first;
+    }
+    if let Some(svc) = svc {
+        let by_name = adb::run(adb, &["connect", &svc.name]);
+        if matches!(&by_name, Ok(out) if out.contains("connected to")) {
+            return by_name;
+        }
+    }
+    first
+}
+
+/// True if adb already lists this mDNS service, whether under `ip:port` or
+/// under its service name.
+fn is_service_connected(connected: &HashSet<String>, svc: &MdnsService) -> bool {
+    connected.contains(&svc.address) || connected.iter().any(|s| s.starts_with(&svc.name))
 }
 
 /// Turning a raw adb error into something actionable: a discovered mDNS port
@@ -389,6 +425,11 @@ fn connect_error_hint(err: &str) -> String {
         || lower.contains("timed out")
     {
         format!("{}（端口可能已过期，在手机上重新开关无线调试后再试）", err.trim())
+    } else if lower.contains("failed to connect to") {
+        format!(
+            "{}（mDNS 已发现端口但 adb 未连上：确认手机已配对，或插一次数据线点「使用 WiFi」改用固定端口）",
+            err.trim()
+        )
     } else {
         err.trim().to_string()
     }
@@ -476,7 +517,7 @@ fn discover_once(shared: Arc<Shared>, adb: &PathBuf) {
 
     let mut changed = false;
     for svc in &services {
-        if connected.contains(&svc.address) {
+        if is_service_connected(&connected, svc) {
             continue;
         }
         // Only auto-connect phones we already know, so a neighbour's phone
@@ -484,7 +525,7 @@ fn discover_once(shared: Arc<Shared>, adb: &PathBuf) {
         if !known_phone(svc, &remembered, &known_serials) {
             continue;
         }
-        if !connects(adb, &svc.address) {
+        if !matches!(adb_connect(adb, Some(svc), &svc.address), Ok(out) if out.contains("connected to")) {
             log::debug!("mDNS phone at {} is not connectable yet", svc.address);
             continue;
         }
@@ -759,6 +800,21 @@ mod tests {
         assert!(auth.contains("配对"), "{auth}");
         let refused = connect_error_hint("failed to connect: Connection refused");
         assert!(refused.contains("端口"), "{refused}");
+        let bare = connect_error_hint("failed to connect to 192.168.66.139:43823");
+        assert!(bare.contains("配对"), "{bare}");
         assert_eq!(connect_error_hint("  unknown error \n"), "unknown error");
+    }
+
+    #[test]
+    fn mdns_service_connected_under_either_serial() {
+        let svc = MdnsService {
+            name: "adb-FQZ5RPJCXMQJ8999-abc123".into(),
+            address: "192.168.66.139:43823".into(),
+        };
+        let by_ip = HashSet::from(["192.168.66.139:43823".to_string()]);
+        let by_name = HashSet::from(["adb-FQZ5RPJCXMQJ8999-abc123._adb-tls-connect._tcp".to_string()]);
+        assert!(is_service_connected(&by_ip, &svc));
+        assert!(is_service_connected(&by_name, &svc));
+        assert!(!is_service_connected(&HashSet::new(), &svc));
     }
 }

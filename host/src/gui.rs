@@ -1271,7 +1271,7 @@ impl App {
                             .color(p.text),
                         );
                         if ui.small_button("连接").clicked() {
-                            mirror::connect(app.shared.clone(), svc.address.clone());
+                            mirror::connect_mdns(app.shared.clone(), (*svc).clone());
                         }
                     });
                 }
