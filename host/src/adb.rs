@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crate::state::{AdbDevice, MdnsService, Shared};
+use crate::state::{AdbDevice, MdnsKind, MdnsService, Shared};
 
 pub fn spawn(shared: Arc<Shared>, port: u16) {
     let Some(adb) = find_adb() else {
@@ -167,7 +167,8 @@ pub fn mdns_services(adb: &PathBuf) -> Result<Vec<MdnsService>, String> {
 /// adb-R5CT1234ABC-xYz12a	_adb-tls-pairing._tcp	192.168.1.20:41235
 /// ```
 ///
-/// Only `_adb-tls-connect._tcp` is useful here: pairing is a one-time step.
+/// Both connect and pairing services are reported; the pairing service only
+/// appears while the phone's "Pair device with pairing code" dialog is open.
 pub fn parse_mdns_services(text: &str) -> Vec<MdnsService> {
     text.lines()
         .filter_map(|line| {
@@ -175,10 +176,12 @@ pub fn parse_mdns_services(text: &str) -> Vec<MdnsService> {
             let name = parts.next()?;
             let kind = parts.next()?;
             let address = parts.next()?;
-            if kind.trim_end_matches('.') != "_adb-tls-connect._tcp" || !address.contains(':') {
-                return None;
-            }
-            if !name.starts_with("adb-") {
+            let kind = match kind.trim_end_matches('.') {
+                "_adb-tls-connect._tcp" => MdnsKind::Connect,
+                "_adb-tls-pairing._tcp" => MdnsKind::Pairing,
+                _ => return None,
+            };
+            if !address.contains(':') || !name.starts_with("adb-") {
                 return None;
             }
             let (host, port) = address.rsplit_once(':')?;
@@ -188,9 +191,15 @@ pub fn parse_mdns_services(text: &str) -> Vec<MdnsService> {
             Some(MdnsService {
                 name: name.to_string(),
                 address: address.to_string(),
+                kind,
             })
         })
         .collect()
+}
+
+/// One-time pairing for Android 11+ wireless debugging (`adb pair ip:port CODE`).
+pub fn pair(adb: &PathBuf, address: &str, code: &str) -> Result<String, String> {
+    run(adb, &["pair", address, code])
 }
 
 /// Runs adb and returns stdout, or stderr as the error.
@@ -258,7 +267,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_connect_services_and_skips_pairing() {
+    fn parses_connect_and_pairing_services() {
         let out = "\
 List of discovered mdns services
 adb-R5CT1234ABC-xYz12a\t_adb-tls-connect._tcp\t192.168.1.20:41237
@@ -266,10 +275,13 @@ adb-R5CT1234ABC-xYz12a\t_adb-tls-pairing._tcp\t192.168.1.20:41235
 adb-other-id-klmno\t_adb-tls-connect._tcp.\t192.168.1.21:39871
 ";
         let services = parse_mdns_services(out);
-        assert_eq!(services.len(), 2);
+        assert_eq!(services.len(), 3);
         assert_eq!(services[0].name, "adb-R5CT1234ABC-xYz12a");
         assert_eq!(services[0].address, "192.168.1.20:41237");
-        assert_eq!(services[1].address, "192.168.1.21:39871");
+        assert_eq!(services[0].kind, MdnsKind::Connect);
+        assert_eq!(services[1].address, "192.168.1.20:41235");
+        assert_eq!(services[1].kind, MdnsKind::Pairing);
+        assert_eq!(services[2].address, "192.168.1.21:39871");
     }
 
     #[test]

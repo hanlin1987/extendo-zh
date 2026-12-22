@@ -346,12 +346,21 @@ pub struct AdbDevice {
 }
 
 /// A wireless-debugging service advertised over mDNS (Android 11+).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MdnsKind {
+    /// `_adb-tls-connect._tcp`: pass to `adb connect`.
+    Connect,
+    /// `_adb-tls-pairing._tcp`: pass to `adb pair`, only while the pairing dialog is open.
+    Pairing,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MdnsService {
     /// Instance name such as `adb-R5CT1234ABC-xYz12a`; carries the serial.
     pub name: String,
-    /// Current `ip:port` to pass to `adb connect`.
+    /// Current `ip:port` to pass to `adb connect` / `adb pair`.
     pub address: String,
+    pub kind: MdnsKind,
 }
 
 /// A phone running the Extendo storage server, found on WiFi.
@@ -375,10 +384,14 @@ pub struct Status {
     pub mirroring: Vec<String>,
     /// Busy message per serial (e.g. "Switching to WiFi…").
     pub mirror_busy: Vec<(String, String)>,
-    /// Wireless-debugging ports currently advertised over mDNS.
+    /// Wireless-debugging connect ports currently advertised over mDNS.
     pub mdns_services: Vec<MdnsService>,
+    /// Pairing port advertised while the phone's pairing dialog is open.
+    pub mdns_pairing: Option<MdnsService>,
     /// Why mDNS discovery isn't working, if known (shown in the mirror card).
     pub mdns_note: Option<String>,
+    /// Result of a one-time wireless debugging pairing attempt.
+    pub pair_note: Option<(bool, String)>,
     /// Result of the last manual WiFi connect attempt: (ok, message).
     /// Without this, a failed `adb connect` is silent in the UI.
     pub connect_note: Option<(bool, String)>,

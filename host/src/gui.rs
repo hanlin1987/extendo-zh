@@ -103,6 +103,7 @@ struct App {
     pairing_seen: Option<String>,
     /// Text fields.
     mirror_address: String,
+    mirror_pair_code: String,
     storage_address: String,
     /// Why the login entry could not be written, shown under its checkbox.
     login_error: Option<String>,
@@ -170,6 +171,7 @@ impl App {
                 _ => Tab::Screen,
             },
             mirror_address: String::new(),
+            mirror_pair_code: String::new(),
             storage_address: String::new(),
             pairing_seen: None,
             login_error: None,
@@ -1280,6 +1282,36 @@ impl App {
                 ui.label(RichText::new(note).size(12.0).color(p.warn));
             }
             if let Some((ok, note)) = &status.connect_note {
+                ui.label(
+                    RichText::new(note)
+                        .size(12.0)
+                        .color(if *ok { p.good } else { p.warn }),
+                );
+            }
+            if let Some(pairing) = &status.mdns_pairing {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("手机已打开「使用配对码配对设备」，配对一次即可长期免配对")
+                        .size(12.0)
+                        .color(p.text),
+                );
+                ui.horizontal(|ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut app.mirror_pair_code)
+                            .hint_text("6 位配对码")
+                            .desired_width(100.0),
+                    );
+                    if ui.button("配对").clicked() {
+                        mirror::pair(
+                            app.shared.clone(),
+                            pairing.address.clone(),
+                            app.mirror_pair_code.clone(),
+                        );
+                    }
+                    ui.label(RichText::new(&pairing.address).size(12.0).color(p.muted));
+                });
+            }
+            if let Some((ok, note)) = &status.pair_note {
                 ui.label(
                     RichText::new(note)
                         .size(12.0)

@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::adb;
-use crate::state::{AdbDevice, MirrorSettings, MdnsService, Shared};
+use crate::state::{AdbDevice, MirrorSettings, MdnsKind, MdnsService, Shared};
 
 /// Port used for adb over WiFi.
 const ADB_WIFI_PORT: u16 = 5555;
@@ -486,8 +486,9 @@ pub fn spawn_mdns(shared: Arc<Shared>) {
             };
             if !shared.settings().mirror.mdns_auto {
                 shared.update_status(|s| {
-                    if !s.mdns_services.is_empty() || s.mdns_note.is_some() {
+                    if !s.mdns_services.is_empty() || s.mdns_pairing.is_some() || s.mdns_note.is_some() {
                         s.mdns_services.clear();
+                        s.mdns_pairing = None;
                         s.mdns_note = None;
                     }
                 });
@@ -501,10 +502,15 @@ pub fn spawn_mdns(shared: Arc<Shared>) {
 /// One discovery pass: publish what mDNS sees, and bring back any remembered
 /// phone whose port just changed.
 fn discover_once(shared: Arc<Shared>, adb: &PathBuf) {
-    let (services, note) = match adb::mdns_services(adb) {
+    let (all, note) = match adb::mdns_services(adb) {
         Ok(list) => (list, None),
         Err(e) => (Vec::new(), Some(mdns_hint(&e))),
     };
+    let pairing = all.iter().find(|s| s.kind == MdnsKind::Pairing).cloned();
+    let services: Vec<MdnsService> = all
+        .into_iter()
+        .filter(|s| s.kind == MdnsKind::Connect)
+        .collect();
     let connected = adb::device_serials(adb);
     let remembered = shared.settings().wifi_phones.clone();
     let known_serials: Vec<String> = shared
@@ -549,12 +555,46 @@ fn discover_once(shared: Arc<Shared>, adb: &PathBuf) {
             }
         }
     }
-    if changed || shared.status().mdns_services != services || shared.status().mdns_note != note {
+    if changed
+        || shared.status().mdns_services != services
+        || shared.status().mdns_pairing != pairing
+        || shared.status().mdns_note != note
+    {
         shared.update_status(|s| {
             s.mdns_services = services;
+            s.mdns_pairing = pairing;
             s.mdns_note = note;
         });
     }
+}
+
+/// Pairs this PC with the phone once, using the port advertised while the
+/// phone's "Pair device with pairing code" dialog is open.
+pub fn pair(shared: Arc<Shared>, address: String, code: String) {
+    let Some(adb) = shared.status().adb_path.clone() else {
+        return;
+    };
+    let code = code.trim().to_string();
+    if code.len() < 6 {
+        shared.update_status(|s| {
+            s.pair_note = Some((false, "请输入手机屏幕上显示的 6 位配对码".into()));
+        });
+        return;
+    }
+    shared.update_status(|s| s.pair_note = Some((true, format!("正在配对 {address}…"))));
+    thread::spawn(move || {
+        let note = match adb::pair(&adb, &address, &code) {
+            Ok(out) if out.to_ascii_lowercase().contains("successfully paired") => {
+                log::info!("paired with wireless debugging at {address}");
+                (true, "配对成功！现在可以点「连接」并自动重连了".to_string())
+            }
+            Ok(out) | Err(out) => {
+                log::warn!("cannot pair with {address}: {out}");
+                (false, format!("配对失败：{}", out.trim()))
+            }
+        };
+        shared.update_status(|s| s.pair_note = Some(note));
+    });
 }
 
 /// True if this mDNS service is a phone we have seen before, matched by host
@@ -810,6 +850,7 @@ mod tests {
         let svc = MdnsService {
             name: "adb-FQZ5RPJCXMQJ8999-abc123".into(),
             address: "192.168.66.139:43823".into(),
+            kind: MdnsKind::Connect,
         };
         let by_ip = HashSet::from(["192.168.66.139:43823".to_string()]);
         let by_name = HashSet::from(["adb-FQZ5RPJCXMQJ8999-abc123._adb-tls-connect._tcp".to_string()]);
