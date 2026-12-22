@@ -379,6 +379,9 @@ pub struct Status {
     pub mdns_services: Vec<MdnsService>,
     /// Why mDNS discovery isn't working, if known (shown in the mirror card).
     pub mdns_note: Option<String>,
+    /// Result of the last manual WiFi connect attempt: (ok, message).
+    /// Without this, a failed `adb connect` is silent in the UI.
+    pub connect_note: Option<(bool, String)>,
     pub storage_phones: Vec<StoragePhone>,
     pub storage_searching: bool,
     /// A tablet waiting for the user to allow it.

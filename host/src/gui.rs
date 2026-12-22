@@ -1279,6 +1279,13 @@ impl App {
             if let Some(note) = &status.mdns_note {
                 ui.label(RichText::new(note).size(12.0).color(p.warn));
             }
+            if let Some((ok, note)) = &status.connect_note {
+                ui.label(
+                    RichText::new(note)
+                        .size(12.0)
+                        .color(if *ok { p.good } else { p.warn }),
+                );
+            }
             ui.horizontal(|ui| {
                 ui.label("按地址连接");
                 ui.add(egui::TextEdit::singleline(&mut app.mirror_address).hint_text("192.168.1.50").desired_width(160.0));

@@ -348,19 +348,50 @@ pub fn connect(shared: Arc<Shared>, address: String) {
     } else {
         format!("{address}:{ADB_WIFI_PORT}")
     };
+    shared.update_status(|s| {
+        s.connect_note = Some((true, format!("正在连接 {address}…")));
+    });
     thread::spawn(move || connect_blocking(&shared, &adb, &address));
 }
 
 fn connect_blocking(shared: &Shared, adb: &PathBuf, address: &str) {
-    match adb::run(adb, &["connect", address]) {
+    let note = match adb::run(adb, &["connect", address]) {
         // adb prints "failed to connect" with exit status 0 on older versions.
         Ok(out) if out.contains("connected to") => {
             log::info!("phone connected over WiFi at {address}");
             remember_address(shared, address);
+            (true, format!("已连接 {address}，请在上方手机列表点「镜像」开始投屏"))
         }
-        Ok(out) | Err(out) => log::warn!("cannot connect to {address}: {out}"),
+        Ok(out) | Err(out) => {
+            log::warn!("cannot connect to {address}: {out}");
+            (false, format!("连接 {address} 失败：{}", connect_error_hint(&out)))
+        }
+    };
+    shared.update_status(|s| s.connect_note = Some(note));
+}
+
+/// Turning a raw adb error into something actionable: a discovered mDNS port
+/// is useless until the phone has been paired (or until the port is refreshed).
+fn connect_error_hint(err: &str) -> String {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("unauthorized")
+        || lower.contains("authenticate")
+        || lower.contains("pair")
+        || lower.contains("key")
+    {
+        format!(
+            "{}（请先在手机「无线调试 → 使用配对码配对设备」配对一次，或插数据线点「使用 WiFi」）",
+            err.trim()
+        )
+    } else if lower.contains("refused")
+        || lower.contains("10061")
+        || lower.contains("timeout")
+        || lower.contains("timed out")
+    {
+        format!("{}（端口可能已过期，在手机上重新开关无线调试后再试）", err.trim())
+    } else {
+        err.trim().to_string()
     }
-    shared.changed();
 }
 
 pub fn disconnect(shared: Arc<Shared>, address: String, forget: bool) {
@@ -717,3 +748,17 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
         "复制到手机的 Download 文件夹",
     ),
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connect_error_hints_pairing_and_stale_port() {
+        let auth = connect_error_hint("failed to authenticate");
+        assert!(auth.contains("配对"), "{auth}");
+        let refused = connect_error_hint("failed to connect: Connection refused");
+        assert!(refused.contains("端口"), "{refused}");
+        assert_eq!(connect_error_hint("  unknown error \n"), "unknown error");
+    }
+}
