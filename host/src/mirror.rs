@@ -10,7 +10,7 @@ use std::thread;
 use std::time::Duration;
 
 use crate::adb;
-use crate::state::{AdbDevice, MirrorSettings, Shared};
+use crate::state::{AdbDevice, MirrorSettings, MdnsService, Shared};
 
 /// Port used for adb over WiFi.
 const ADB_WIFI_PORT: u16 = 5555;
@@ -356,11 +356,7 @@ fn connect_blocking(shared: &Shared, adb: &PathBuf, address: &str) {
         // adb prints "failed to connect" with exit status 0 on older versions.
         Ok(out) if out.contains("connected to") => {
             log::info!("phone connected over WiFi at {address}");
-            let mut s = shared.settings.lock().unwrap();
-            if !s.wifi_phones.iter().any(|p| p == address) {
-                s.wifi_phones.push(address.to_string());
-                s.save();
-            }
+            remember_address(shared, address);
         }
         Ok(out) | Err(out) => log::warn!("cannot connect to {address}: {out}"),
     }
@@ -403,6 +399,148 @@ pub fn disable_wifi(shared: Arc<Shared>, device: AdbDevice) {
         }
         shared.changed();
     });
+}
+
+/// Watches mDNS for wireless-debugging ports (Android 11+ rotates the port
+/// every time the switch is toggled) and reconnects remembered phones
+/// automatically. Starts alongside `detect` and `reconnect_saved`.
+pub fn spawn_mdns(shared: Arc<Shared>) {
+    thread::Builder::new()
+        .name("mirror-mdns".into())
+        .spawn(move || loop {
+            thread::sleep(Duration::from_secs(2));
+            let Some(adb) = shared.status().adb_path.clone() else {
+                continue;
+            };
+            if !shared.settings().mirror.mdns_auto {
+                shared.update_status(|s| {
+                    if !s.mdns_services.is_empty() || s.mdns_note.is_some() {
+                        s.mdns_services.clear();
+                        s.mdns_note = None;
+                    }
+                });
+                continue;
+            }
+            discover_once(shared.clone(), &adb);
+        })
+        .expect("spawn mirror-mdns thread");
+}
+
+/// One discovery pass: publish what mDNS sees, and bring back any remembered
+/// phone whose port just changed.
+fn discover_once(shared: Arc<Shared>, adb: &PathBuf) {
+    let (services, note) = match adb::mdns_services(adb) {
+        Ok(list) => (list, None),
+        Err(e) => (Vec::new(), Some(mdns_hint(&e))),
+    };
+    let connected = adb::device_serials(adb);
+    let remembered = shared.settings().wifi_phones.clone();
+    let known_serials: Vec<String> = shared
+        .status()
+        .usb_devices
+        .iter()
+        .filter(|d| !d.wifi && d.wifi_debugging)
+        .map(|d| d.serial.clone())
+        .collect();
+
+    let mut changed = false;
+    for svc in &services {
+        if connected.contains(&svc.address) {
+            continue;
+        }
+        // Only auto-connect phones we already know, so a neighbour's phone
+        // advertising on the same Wi-Fi is never connected behind the user's back.
+        if !known_phone(svc, &remembered, &known_serials) {
+            continue;
+        }
+        if !connects(adb, &svc.address) {
+            log::debug!("mDNS phone at {} is not connectable yet", svc.address);
+            continue;
+        }
+        log::info!("mDNS found wireless debugging at {}, reconnecting", svc.address);
+        let old_serial = remember_address(&shared, &svc.address);
+        changed = true;
+        // If this phone's mirror window was open on the old port, move it to
+        // the new one so the session survives a phone reboot / toggle.
+        if let Some(old) = old_serial {
+            if shared.status().mirroring.contains(&old) {
+                stop(&old);
+                start(
+                    shared.clone(),
+                    AdbDevice {
+                        serial: svc.address.clone(),
+                        model: phone_model(&svc.name),
+                        wifi: true,
+                        wifi_debugging: true,
+                    },
+                );
+            }
+        }
+    }
+    if changed || shared.status().mdns_services != services || shared.status().mdns_note != note {
+        shared.update_status(|s| {
+            s.mdns_services = services;
+            s.mdns_note = note;
+        });
+    }
+}
+
+/// True if this mDNS service is a phone we have seen before, matched by host
+/// IP (the port is what moves) or by the serial inside the service name.
+fn known_phone(svc: &MdnsService, remembered: &[String], known_serials: &[String]) -> bool {
+    let Some((host, _)) = svc.address.rsplit_once(':') else {
+        return false;
+    };
+    if remembered.iter().any(|a| host_of(a) == Some(host)) {
+        return true;
+    }
+    let Some(name_serial) = svc.name.strip_prefix("adb-").and_then(|n| n.rsplit_once('-')) else {
+        return false;
+    };
+    known_serials
+        .iter()
+        .any(|s| s == name_serial.0 || s.starts_with(name_serial.0))
+}
+
+fn host_of(address: &str) -> Option<&str> {
+    address.rsplit_once(':').map(|(h, _)| h)
+}
+
+/// Replaces the remembered `ip:oldport` for this phone with `ip:newport`,
+/// returning the old address if it changed.
+fn remember_address(shared: &Shared, address: &str) -> Option<String> {
+    let host = host_of(address)?;
+    let mut s = shared.settings.lock().unwrap();
+    let mut old = None;
+    for a in &mut s.wifi_phones {
+        if host_of(a) == Some(host) && a != address {
+            old = Some(a.clone());
+            *a = address.to_string();
+            break;
+        }
+    }
+    if !s.wifi_phones.iter().any(|a| a == address) {
+        s.wifi_phones.push(address.to_string());
+    }
+    s.save();
+    old
+}
+
+/// `adb-R5CT1234ABC-xYz12a` -> `R5CT1234ABC`.
+pub fn phone_model(name: &str) -> String {
+    name.strip_prefix("adb-")
+        .and_then(|n| n.rsplit_once('-'))
+        .map(|(s, _)| s.to_string())
+        .unwrap_or_else(|| "WiFi 手机".to_string())
+}
+
+fn mdns_hint(err: &str) -> String {
+    if cfg!(windows) && (err.contains("mdns") || err.contains("Bonjour") || err.contains("available")) {
+        "mDNS 不可用：请放行 UDP 5353，或设置 ADB_MDNS_OPENSCREEN=1 后重启 adb"
+            .to_string()
+    } else {
+        format!("mDNS 发现失败：{err}")
+    }
 }
 
 /// Re-connects remembered WiFi phones at startup.

@@ -139,6 +139,9 @@ pub struct MirrorSettings {
     pub camera: bool,
     /// Back / Home / Recents bar drawn under the phone in the mirror window.
     pub navbar: bool,
+    /// Discover wireless-debugging ports over mDNS and reconnect remembered
+    /// phones automatically when Android rotates the port.
+    pub mdns_auto: bool,
 }
 
 impl Default for MirrorSettings {
@@ -158,6 +161,7 @@ impl Default for MirrorSettings {
             record: false,
             camera: false,
             navbar: true,
+            mdns_auto: true,
         }
     }
 }
@@ -341,6 +345,15 @@ pub struct AdbDevice {
     pub wifi_debugging: bool,
 }
 
+/// A wireless-debugging service advertised over mDNS (Android 11+).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MdnsService {
+    /// Instance name such as `adb-R5CT1234ABC-xYz12a`; carries the serial.
+    pub name: String,
+    /// Current `ip:port` to pass to `adb connect`.
+    pub address: String,
+}
+
 /// A phone running the Extendo storage server, found on WiFi.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoragePhone {
@@ -362,6 +375,10 @@ pub struct Status {
     pub mirroring: Vec<String>,
     /// Busy message per serial (e.g. "Switching to WiFi…").
     pub mirror_busy: Vec<(String, String)>,
+    /// Wireless-debugging ports currently advertised over mDNS.
+    pub mdns_services: Vec<MdnsService>,
+    /// Why mDNS discovery isn't working, if known (shown in the mirror card).
+    pub mdns_note: Option<String>,
     pub storage_phones: Vec<StoragePhone>,
     pub storage_searching: bool,
     /// A tablet waiting for the user to allow it.

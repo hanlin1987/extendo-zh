@@ -272,6 +272,7 @@ fn main() -> Result<()> {
     background::refresh_start_at_login();
     server::start(shared.clone());
     mirror::detect(shared.clone());
+    mirror::spawn_mdns(shared.clone());
     mirror::reconnect_saved(shared.clone());
 
     if !args.headless {

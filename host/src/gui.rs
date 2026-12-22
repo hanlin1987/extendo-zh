@@ -1150,7 +1150,7 @@ impl App {
                         .color(p.muted),
                 );
             }
-            for d in devices {
+            for d in &devices {
                 let running = fake || status.mirroring.contains(&d.serial);
                 let busy = status.mirror_busy.iter().find(|(s, _)| *s == d.serial).map(|(_, m)| m.clone());
                 Frame::default()
@@ -1243,6 +1243,42 @@ impl App {
                 ui.add_space(6.0);
             }
             ui.add_space(4.0);
+            // Wireless debugging services found over mDNS. Known phones are
+            // reconnected automatically; new ones can be added with one click
+            // without typing Android's rotating port.
+            let connected: std::collections::HashSet<&str> =
+                devices.iter().map(|d| d.serial.as_str()).collect();
+            let discovered: Vec<_> = status
+                .mdns_services
+                .iter()
+                .filter(|s| !connected.contains(s.address.as_str()))
+                .collect();
+            if !discovered.is_empty() {
+                ui.label(
+                    RichText::new("发现无线调试手机（连接一次后，端口再变会自动重连）")
+                        .size(12.0)
+                        .color(p.muted),
+                );
+                for svc in discovered {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}",
+                                mirror::phone_model(&svc.name),
+                                svc.address
+                            ))
+                            .size(12.0)
+                            .color(p.text),
+                        );
+                        if ui.small_button("连接").clicked() {
+                            mirror::connect(app.shared.clone(), svc.address.clone());
+                        }
+                    });
+                }
+            }
+            if let Some(note) = &status.mdns_note {
+                ui.label(RichText::new(note).size(12.0).color(p.warn));
+            }
             ui.horizontal(|ui| {
                 ui.label("按地址连接");
                 ui.add(egui::TextEdit::singleline(&mut app.mirror_address).hint_text("192.168.1.50").desired_width(160.0));
@@ -1250,13 +1286,9 @@ impl App {
                     mirror::connect(app.shared.clone(), app.mirror_address.trim().to_string());
                 }
             });
-            // No list of remembered addresses here: the network port is not
-            // stable (a fresh `adb tcpip` or a new wireless-debugging session
-            // picks another one), so a stored "ip:port" is stale more often
-            // than not. Typing the address is one line either way.
             ui.label(
                 RichText::new(format!(
-                    "WiFi：先用数据线连接手机一次并点击“使用 WiFi”，之后拔线也能连；手机已开无线调试时，也可直接填 IP:端口。· 由 {version} 提供支持"
+                    "WiFi：手机开启无线调试后会自动发现当前端口并连接已配对手机，不用再手输端口；也可先插数据线点“使用 WiFi”。· 由 {version} 提供支持"
                 ))
                 .size(12.0)
                 .color(p.muted),
@@ -1348,6 +1380,10 @@ impl App {
             ui.checkbox(
                 &mut next.camera,
                 "显示手机摄像头画面而非屏幕（Android 12+）",
+            );
+            ui.checkbox(
+                &mut next.mdns_auto,
+                "自动发现无线调试端口（mDNS，端口变化后自动重连）",
             );
             ui.label(
                 RichText::new("更改将在下次打开镜像窗口时生效。")
